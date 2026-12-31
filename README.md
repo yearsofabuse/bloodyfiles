@@ -1,0 +1,161 @@
+<div align="center">
+
+<img src="docs/images/logo.png" width="112" alt="">
+
+# bloodyfiles
+
+**A small, native file explorer for Windows 11, written in [Blood](https://github.com/anomalyco/blood).**
+
+Tabs, glass, a preview pane and 75 settings, in one 829 KB program that uses about 3.5 MB of memory.
+
+[![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
+[![829 KB](https://img.shields.io/badge/size-829_KB-2ea043?style=flat-square)](#small-on-purpose)
+[![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
+
+[Install](#install) · [Features](#features) · [Settings](#settings) · [Shortcuts](#shortcuts) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
+
+<img src="docs/images/hero.png" alt="bloodyfiles showing a folder grouped by date, with a picture in the preview pane">
+
+</div>
+
+## Small on purpose
+
+| | bloodyfiles 0.3.0 |
+|:--|--:|
+| Memory in a normal folder | **3.5 MB** |
+| Memory in a folder of 100,000 files | **12.3 MB** |
+| Time to open those 100,000 files | **0.2 to 0.35 s** |
+| CPU while idle | **0 ms** |
+| Program size | **829 KB** |
+
+Measured on one Windows 11 PC. Memory is the private working set. The highest reading was 18 MB, after selecting and refreshing all 100,000 files.
+
+## Install
+
+1. Download `bloodyfiles.exe` from the [latest release](../../releases/latest).
+2. Run it. There's nothing to install.
+
+To open a folder straight away, pass its path:
+
+```powershell
+bloodyfiles.exe "C:\Projects"
+```
+
+The program isn't signed yet, so Windows may warn you the first time. Each release lists a SHA-256 you can check:
+
+```powershell
+Get-FileHash bloodyfiles.exe
+```
+
+## Features
+
+- **Tabs.** Reopen the last one you closed, jump to one by number, or pick up where you left off next time.
+- **Drag and drop.** Works between tabs, folders and other programs. Hold files over a tab and it opens, so you can drop them inside.
+- **Preview pane.** Pictures, thumbnails and the start of text files, with optional line numbers.
+- **Groups by date.** Today, Yesterday, This week and so on, each of which folds away.
+- **Quick filter.** Press <kbd>Ctrl</kbd> + <kbd>F</kbd> and type to narrow down the folder you're in.
+- **A sidebar that's yours.** Pin folders, see how full each drive is, and hide what you don't use.
+- **Stays up to date.** Changes from other programs show up as they happen.
+- **Looks at home on Windows 11.** Glass, Mica or solid, in light, dark or black, with any accent color.
+- **Stays on your PC.** There's no networking code, so no telemetry and no update checks.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/light.png" alt="The light theme, with a text file in the preview pane"></td>
+<td width="50%"><img src="docs/images/black.png" alt="The black theme"></td>
+</tr>
+<tr>
+<td align="center">Light, with a text preview</td>
+<td align="center">Black, for OLED screens</td>
+</tr>
+</table>
+
+## Settings
+
+Press <kbd>Ctrl</kbd> + <kbd>,</kbd>. There are 75 settings on 12 pages, a search box that finds any of them, and an arrow beside each one you've changed that puts it back. Changes apply right away in every open window.
+
+<img src="docs/images/settings.png" alt="The Appearance page in Settings: theme, background, accent color, corners, font and size">
+
+| Page | What you can change |
+|:--|:--|
+| **General** | What opens first, window size, tips |
+| **Appearance** | Theme, background, accent color, corners, font, size from 80% to 150% |
+| **Layout** | Toolbar, status bar, row height, scroll bar, sidebar width |
+| **Sidebar** | Which folders and drives show, free space |
+| **Files and folders** | Hidden files, extensions, sorting, grouping, columns, dates and sizes |
+| **Tabs** | Where new tabs open, close buttons, tab width |
+| **Preview** | Width, pictures, text, line numbers, details |
+| **Mouse and keys** | One click or two, Backspace, typing in the list, right-click menu |
+| **File actions** | Moving or copying when you drag, deleting, warnings, which terminal opens |
+
+Shortcuts, Advanced and About make up the other three.
+
+**Portable use:** settings live in `%LOCALAPPDATA%\bloodyfiles\settings.txt`, as plain text. Put a `settings.txt` beside `bloodyfiles.exe` and it uses that one instead.
+
+## Shortcuts
+
+| Keys | What they do |
+|:--|:--|
+| <kbd>Ctrl</kbd> + <kbd>T</kbd> / <kbd>W</kbd> | New tab, close tab |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | Reopen the last tab you closed |
+| <kbd>Ctrl</kbd> + <kbd>Tab</kbd> | Next tab |
+| <kbd>Alt</kbd> + <kbd>←</kbd> / <kbd>→</kbd> / <kbd>↑</kbd> | Back, forward, up |
+| <kbd>Ctrl</kbd> + <kbd>L</kbd> | Type a path |
+| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Filter this folder |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>N</kbd> | New folder |
+| <kbd>F2</kbd> | Rename |
+| <kbd>Ctrl</kbd> + <kbd>H</kbd> | Show or hide hidden files |
+| <kbd>Alt</kbd> + <kbd>P</kbd> | Show or hide the preview |
+| <kbd>Alt</kbd> + <kbd>Enter</kbd> | Properties |
+
+The rest are in Settings, under Shortcuts.
+
+## Build from source
+
+You need [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and what its [Windows guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md) lists: LLVM, and the Visual Studio Build Tools with a Windows SDK. Then, from this folder:
+
+```powershell
+blood check
+blood test
+blood build bloodyfiles.main -o out/bloodyfiles.exe
+```
+
+<details>
+<summary><b>How it's put together</b></summary>
+
+<br>
+
+bloodyfiles talks to Win32 directly, with no UI framework and no browser engine. Three choices keep it small:
+
+- **Rows are drawn only when they're on screen.** Windows' own list control handles scrolling, selecting and the keyboard, and asks for each row as it needs it.
+- **Slow work stays off the window's thread.** Folders, icons and text previews are read in the background, so a slow disk doesn't hold up the window.
+- **Shell extensions run in a helper process.** Copying, deleting and the full right-click menu load other programs' code. That happens in a short-lived second process, so its memory and crashes stay out of the window.
+
+| File | What's in it |
+|:--|:--|
+| `main.blood` | Starts the window or a helper job |
+| `app.blood` | Messages, navigation, selection, menus and keys |
+| `view.blood` | Layout and everything around the file list |
+| `rows.blood` | How the list's rows look |
+| `draw.blood` | Shapes, text and icons with real transparency |
+| `page.blood`, `settings.blood` | The Settings tab, and the table that drives it |
+| `model.blood` | Listing, sorting, filtering, paths and formatting |
+| `drag.blood` | Drag and drop |
+| `shellops.blood` | File jobs in the helper process |
+| `work.blood` | Background threads |
+| `places.blood` | Sidebar folders and drives |
+| `win.blood` | The Win32 functions it uses |
+
+</details>
+
+## Good to know
+
+- There's one view, a list with columns. Icon and tile views don't exist yet.
+- The filter looks in the folder you're in, not in the folders below it.
+- It doesn't replace File Explorer as the default. Both work side by side.
+- Windows 10 and setups with several monitors haven't been tested.
+
+## Thanks
+
+To [Blood](https://github.com/anomalyco/blood), the language it's written in, and to [rustyfiles](https://github.com/gelenmedya/rustyfiles), which gave the idea.

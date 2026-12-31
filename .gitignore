@@ -7,3 +7,6 @@
 *.o
 *.obj
 /bloodyfiles
+
+# Built programs
+/out/

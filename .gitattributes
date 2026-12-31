@@ -1,1 +1,8 @@
 * text=auto eol=lf
+*.png binary
+*.ico binary
+
+# GitHub doesn't know Blood yet. Its syntax is close enough to Rust to be colored as Rust,
+# without counting as Rust in the language bar.
+*.blood linguist-language=Rust linguist-detectable=false
+*.sh linguist-detectable=false
