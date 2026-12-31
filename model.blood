@@ -34,6 +34,8 @@ pub struct Listing {
     found: bool
     folders: Vec<str>
     root: str
+    /// For the Recycle Bin, where each file is now, while `folders` say where it was. Else nothing.
+    files: Vec<str>
 }
 
 /// A heading, and the `count` files under it, starting at `first` in `order`. Closed ones hide them.
@@ -58,7 +60,7 @@ pub struct Rules {
 }
 
 pub fn Listing.empty() -> Listing {
-    Listing { path: "", names: [], entries: [], order: [], groups: [], error: 0, found: false, folders: [], root: "" }
+    Listing { path: "", names: [], entries: [], order: [], groups: [], error: 0, found: false, folders: [], root: "", files: [] }
 }
 
 pub fn Listing.of_search(path: str, root: str) -> Listing {
@@ -80,7 +82,10 @@ pub fn Listing.add(mut l: Listing, more: Listing) {
 }
 
 /// A file's full path.
-pub fn Listing.full(l: Listing, entry: u64) -> str {
+pub fn Listing.full(l: Listing, entry: u64) -> str { if l.files.len() > 0 { l.files[entry].clone() } else { l.first_path(entry) } }
+
+/// The path it goes by. In the Recycle Bin that's where it was.
+pub fn Listing.first_path(l: Listing, entry: u64) -> str {
     join_path(if l.found { l.folders[l.entries[entry].folder.to_u64()] } else { l.path }, l.name(entry))
 }
 
@@ -415,8 +420,12 @@ pub fn Listing.find_prefix(l: Listing, fold: [u16], prefix: [u16], start: u64) -
     .None
 }
 
-/// The row showing the file called `name`, or `.None`.
+/// The row showing the file whose key is `name`, or `.None`.
 pub fn Listing.row_of(l: Listing, name: str) -> Option<u64> {
+    if l.found {
+        for i in 0..l.order.len() { if l.key(l.order[i].to_u64()) == name { return l.row_showing(i) } }
+        return .None
+    }
     let want = std.utf16.utf8_to_utf16(name)
     for i in 0..l.order.len() {
         let e = l.entries[l.order[i].to_u64()]
@@ -439,7 +448,7 @@ pub fn Listing.rows_of(l: Listing, names: Vec<str>) -> Vec<u64> {
     let wanted: Set<str> = Set.new()
     for n in names { let _ = wanted.insert(n.clone()) }
     for i in 0..l.order.len() {
-        if wanted.contains(l.name(l.order[i].to_u64())) {
+        if wanted.contains(l.key(l.order[i].to_u64())) {
             if l.row_showing(i) is .Some(row) { out.push(row) }
         }
     }

@@ -24,6 +24,7 @@ fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
     let message = std.hot.try_with_box<App, str>(state_of(h), { a =>
         if a.searching() && a.listing.order.len() == 0 { return "Searching…" }
         if a.loading || a.listing.order.len() > 0 { return "" }
+        if a.ui.bin { return if a.filter().is_empty() { "The Recycle Bin is empty" } else { "Nothing in the Recycle Bin matches “${a.query}”" } }
         if a.listing.error == 0 && !a.filter().is_empty() && !a.ui.found { return "Nothing here matches “${a.query}”. Press Enter to look inside the folders too." }
         if search_of(a.listing.path) is .Some(s) {
             if a.listing.error == 0 && a.listing.entries.len() > 0 && a.filter().is_empty() { return "Only hidden files match. Ctrl+H shows them." }
@@ -38,7 +39,7 @@ fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
     let spot = all.middle(all.width(), ui.px(140))
     let w = Canvas.open(dc, spot, ui.theme)
     w.clear(spot, s.card)
-    w.glyph(ui.huge_glyphs, if ui.found { 0xE721 } else { 0xE8B7 }, Rect { bottom: spot.top + ui.px(60), ..spot }, s.faint)
+    w.glyph(ui.huge_glyphs, if ui.found { 0xE721 } else if ui.bin { 0xE74D } else { 0xE8B7 }, Rect { bottom: spot.top + ui.px(60), ..spot }, s.faint)
     w.lines(ui.font, message, Rect { top: spot.top + ui.px(76), ..spot }.inset(ui.px(24), 0), s.dim, DT_CENTER)
     w.close()
 }
@@ -99,8 +100,10 @@ fn draw_row(h: u64, d: NmCustomDraw) needs { Win, Gfx, std.Unsafe } {
         v.text(ui.font, ui.shown_name(title, entry.is_dir()), Rect { left: left + ui.px(28), right: name.right - ui.px(6), ..area }, if hidden { s.dim } else { s.text }, 0)
         let pad = ui.px(8)
         v.text(ui.font, ui.when(now, entry.mtime), Rect { top: area.top, bottom: area.bottom, ..date.inset(pad, 0) }, s.dim, 0)
-        v.text(ui.font, label, Rect { top: area.top, bottom: area.bottom, ..kind.inset(pad, 0) }, s.dim, 0)
-        if !entry.is_dir() {
+        let place = Rect { top: area.top, bottom: area.bottom, ..kind.inset(pad, 0) }
+        if ui.has_folders() { v.path(ui.font, label, place, s.dim) } else { v.text(ui.font, label, place, s.dim, 0) }
+        // The Recycle Bin knows how big folders are.
+        if !entry.is_dir() || ui.bin {
             v.text(ui.font, ui.size(entry.size), Rect { left: size.left + pad, right: size.right - ui.px(LAST_GAP), ..area }, s.dim, DT_RIGHT)
         }
     }
@@ -135,7 +138,8 @@ fn draw_title(h: u64, d: NmCustomDraw, r: Rect, column: u64) needs { Win, Gfx, s
     v.clear(r, s.card)
     v.fill(Rect { top: r.bottom - 1, ..r }, s.line)
     if column < 4 {
-        let labels: Vec<str> = ["Name", "Date modified", if ui.found { "Folder" } else { "Type" }, "Size"]
+        let titles = column_titles()
+        let labels: Vec<str> = ["Name", titles[ui.date_title()].clone(), titles[ui.kind_title()].clone(), "Size"]
         let sorted = key.to_column() == column
         let ink = if sorted { s.text } else { s.dim }
         let inner = r.inset(ui.px(8), 0)

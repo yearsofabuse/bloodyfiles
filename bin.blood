@@ -1,0 +1,173 @@
+/// The Recycle Bin, shown in a tab like a folder. Every drive has its own, where a deleted file is
+/// kept as `$R` and some letters. A small `$I` file with the same letters says what it was called,
+/// where it was and when it was deleted. Reading those takes no help from Windows' shell. Putting files
+/// back does, and happens in shellops.blood.
+namespace bloodyfiles
+
+/// The path of its tab, and what dropping files on it is called. No real path looks like it.
+pub const BIN: str = "|bin"
+
+pub const BIN_TITLE: str = "Recycle Bin"
+
+/// `SHQUERYRBINFO`
+@repr(C)
+@derive(Copy)
+pub struct BinFacts { cb: u32 = 24, size: i64 = 0, count: i64 = 0 }
+
+/// What a `$I` file says.
+pub struct Recycled {
+    /// Where the file was.
+    path: str
+    /// For a folder, everything in it.
+    size: u64
+    /// When it was deleted, in FILETIME ticks.
+    when: u64
+}
+
+/// Reads a `$I` file: a version, the size and the time, eight bytes each, and then the path. The first
+/// version, up to Windows 8, gives every path 260 characters. The second says how long it is.
+pub fn recycled_of(bytes: [u8]) -> Option<Recycled> {
+    if bytes.len() < 28 { return .None }
+    let version = number_at(bytes, 0, 8)
+    let from: u64 = if version == 1 { 24 } else if version == 2 { 28 } else { return .None }
+    let most: u64 = if version == 1 { 260 } else { number_at(bytes, 24, 4) }
+    let units: Vec<u16> = []
+    let at = from
+    while units.len() < most && at + 1 < bytes.len() {
+        let u = number_at(bytes, at, 2).to_u16()
+        if u == 0 { break }
+        units.push(u)
+        at += 2
+    }
+    if units.len() == 0 { return .None }
+    .Some(Recycled { path: std.utf16.utf16_to_utf8_lossy(units), size: number_at(bytes, 8, 8), when: number_at(bytes, 16, 8) })
+}
+
+/// `n` bytes as a number, the lowest first.
+fn number_at(bytes: [u8], at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        out = (out << 8) | bytes[at + i].to_u64()
+    }
+    out
+}
+
+/// Everything this user has in the Recycle Bin, on all drives.
+pub fn read_bin() -> Listing needs { Win, std.Unsafe } {
+    let l = Listing.of_search(BIN, "")
+    let me = own_id()
+    let drives = Win.get_logical_drives()
+    let bytes: Vec<u8> = Vec.filled(65600, 0)
+    for i in 0..26u64 {
+        if (drives >> i.to_u32()) & 1 == 0 { continue }
+        let letter = std.utf16.utf16_to_utf8_lossy([65 + i.to_u16()])
+        let root = "$letter:\\"
+        // Windows keeps none for USB sticks and network drives.
+        if Win.get_drive_type(wide(root)) != 3 { continue }
+        let bin = "$root$$Recycle.Bin"
+        // Drives without permissions, like exFAT ones, have no folder for each user.
+        if me.is_empty() || !read_one_bin(mut l, join_path(bin, me), mut bytes) { let _ = read_one_bin(mut l, bin, mut bytes) }
+    }
+    l
+}
+
+/// Adds what one of these folders holds. `false` when it holds nothing.
+fn read_one_bin(mut l: Listing, dir: str, mut bytes: Vec<u8>) -> bool needs { Win } {
+    let raw = read_folder(dir)
+    let kept: Map<str, u64> = Map.new()
+    for i in 0..raw.entries.len() {
+        let name = raw.name(i)
+        if name.starts_with("$$R") { kept.insert(sub(name, 2, name.len()), i) }
+    }
+    let any = false
+    for i in 0..raw.entries.len() {
+        let name = raw.name(i)
+        if !name.starts_with("$$I") { continue }
+        // Without its file, it's only a leftover, which File Explorer doesn't show either.
+        let file = kept.get(sub(name, 2, name.len())) ?? continue
+        let got = read_start(join_path(dir, name), mut bytes)
+        let .Some(was) = recycled_of(bytes[0..got]) else { continue }
+        let folder = parent_path(was.path) ?? was.path.clone()
+        let n = l.folders.len()
+        if n == 0 || l.folders[n - 1] != folder { l.folders.push(move folder) }
+        l.push(std.utf16.utf8_to_utf16(leaf_name(was.path)), raw.entries[file].attrs, was.size, was.when)
+        l.files.push(join_path(dir, raw.name(file)))
+        any = true
+    }
+    any
+}
+
+/// Fills `bytes` from the start of a file, and answers how many there were.
+fn read_start(path: str, mut bytes: Vec<u8>) -> u64 needs { Win } {
+    let file = Win.create_file(wide_path(path), 0x8000_0000, 7, 0, 3, 0, 0)
+    if file == std.u64.MAX { return 0 }
+    let most = bytes.len().to_u32()
+    let got: u32 = 0
+    let _ = Win.read_file(file, mut bytes, most, mut got, 0)
+    let _ = Win.close_handle(file)
+    got.to_u64()
+}
+
+/// This user's number, like `S-1-5-21-…`, which their folder in a drive's bin is named after.
+fn own_id() -> str needs { Win, std.Unsafe } {
+    let token: u64 = 0
+    // The process asking, and TOKEN_QUERY
+    if Win.open_process_token(std.u64.MAX, 8, mut token) == 0 { return "" }
+    // TOKEN_USER starts with the address of the number, which follows it.
+    let user: Vec<u64> = Vec.filled(32, 0)
+    let got: u32 = 0
+    let ok = Win.get_token_information(token, 1, mut user, 256, mut got) != 0
+    let _ = Win.close_handle(token)
+    let text: u64 = 0
+    if !ok || Win.sid_to_text(user[0], mut text) == 0 { return "" }
+    let out = read_wide_at(text)
+    let _ = Win.local_free(text)
+    out
+}
+
+/// How much is in the bins of all drives.
+fn bin_facts() -> BinFacts needs { Win } {
+    let facts = BinFacts {}
+    if Win.query_bin(0, mut facts) < 0 { return BinFacts {} }
+    facts
+}
+
+/// Empties it, after asking. Windows' own question can be switched off, and this can't be undone.
+fn empty_bin(h: u64) needs { Win, std.sys.Fs } {
+    let n = bin_facts().count
+    if n <= 0 {
+        let _ = Win.message_box(h, wide("The Recycle Bin is already empty."), wide("bloodyfiles"), 0x40)
+        return
+    }
+    let what = if n == 1 { "the one item" } else { "all ${format_count(n.to_u64())} items" }
+    // A warning with Yes and No, where Enter means No.
+    if Win.message_box(h, wide("Delete $what in the Recycle Bin for good? You can't get them back."), wide("bloodyfiles"), 0x134) != 6 { return }
+    start_job(h, Job { verb: "empty", arg: "", paths: [] })
+}
+
+/// Puts the selected files back where they were.
+fn restore_selected(h: u64) needs { Win, std.sys.Fs } {
+    let (paths, _) = selected_paths(h)
+    if paths.len() > 0 { start_job(h, Job { verb: "restore", arg: "", paths: move paths }) }
+}
+
+/// Right-clicking the Recycle Bin in the sidebar.
+fn bin_menu(h: u64) needs { Win, Threads, std.Unsafe, std.sys.Fs } {
+    match show_commands(h, [(CMD_OPEN, "&Open"), (CMD_OPEN_TAB, "Open in new &tab"), (0, ""), (CMD_EMPTY, "&Empty Recycle Bin")], .None) {
+        CMD_OPEN => go(h, BIN, "", .New)
+        CMD_OPEN_TAB => open_beside(h, BIN)
+        CMD_EMPTY => empty_bin(h)
+        _ => {}
+    }
+}
+
+/// Whether a command means anything for files in the Recycle Bin. They have to be restored first.
+fn works_in_bin(id: i32) -> bool {
+    match id {
+        CMD_OPEN | CMD_OPEN_TAB | CMD_TERMINAL | CMD_CUT | CMD_COPY | CMD_PASTE | CMD_RENAME | CMD_PIN | CMD_MORE => false
+        CMD_NEW | CMD_NEW_FOLDER | CMD_NEW_FILE | CMD_LOCATION => false
+        _ => true
+    }
+}

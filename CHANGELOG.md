@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 (2026-12-31)
+
+- The Recycle Bin opens in a tab, with where each file was and when it was deleted. Restore files, delete them for good or empty it, all without File Explorer ([#3](https://github.com/yearsofabuse/bloodyfiles/issues/3))
+- Properties has its own window that matches the app: size, dates, owner, what you're allowed to do, and switches for read-only and hidden. It works for files, folders, drives, several things at once and files in the Recycle Bin ([#3](https://github.com/yearsofabuse/bloodyfiles/issues/3))
+- Ctrl+N opens a new window
+
 ## 0.5.0 (2026-12-31)
 
 - Menus match the app: its colors, corners, icons and accent, in every theme ([#2](https://github.com/yearsofabuse/bloodyfiles/issues/2))

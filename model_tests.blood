@@ -439,3 +439,80 @@ test "menus know their keys, ticks and letters" {
     assert !menu_of([(1, "a")], [], false).column && menu_of([(1, "a")], [], true).column
     assert menu_of([(1, "Nothing & more&")], [], false).row_for(120) == .None
 }
+
+/// A `$I` file: its version, its size, when, and the path.
+priv fn info_file(version: u8, size: [u8], when: [u8], path: str) -> Vec<u8> {
+    let out: Vec<u8> = [version, 0, 0, 0, 0, 0, 0, 0]
+    for b in size { out.push(b) }
+    for b in when { out.push(b) }
+    let units = std.utf16.utf8_to_utf16(path)
+    if version == 2 { for n in [units.len() + 1, 0] { for b in [(n & 0xFF).to_u8(), (n >> 8).to_u8()] { out.push(b) } } }
+    for u in units { for b in [(u & 0xFF).to_u8(), (u >> 8).to_u8()] { out.push(b) } }
+    if version == 1 { while out.len() < 544 { out.push(0) } } else { for _ in 0..2u64 { out.push(0) } }
+    out
+}
+
+test "what the Recycle Bin notes about a file is read, in both of Windows' versions" {
+    let size: [u8; 8] = [0x10, 0x27, 0, 0, 1, 0, 0, 0]
+    let when: [u8; 8] = [0, 0x80, 0x3E, 0xD5, 0xDE, 0xB1, 0x9D, 0x01]
+    for version in [1u8, 2] {
+        let .Some(was) = recycled_of(info_file(version, size, when, "D:\\Fotos\\Größe 日本.png")) else { fail NotFound {} }
+        assert was.path == "D:\\Fotos\\Größe 日本.png" && was.size == 0x1_0000_2710 && was.when == 0x019D_B1DE_D53E_8000
+    }
+    // Cut short, empty, or from some later Windows.
+    let whole = info_file(2, size, when, "C:\\a.txt")
+    assert recycled_of(whole[0..20]).is_none() && recycled_of([]).is_none() && recycled_of(info_file(3, size, when, "C:\\a.txt")).is_none()
+    assert recycled_of(info_file(2, size, when, "")).is_none()
+    let .Some(short) = recycled_of(whole[0..34]) else { fail NotFound {} }
+    assert short.path == "C:\\"
+}
+
+test "the Recycle Bin's files have two paths: where they are and where they were" {
+    let l = Listing.of_search(BIN, "")
+    l.folders.push("C:\\Users\\me")
+    l.push(std.utf16.utf8_to_utf16("a.txt"), 0, 5, 100)
+    l.files.push("C:\\$$Recycle.Bin\\S-1\\$$R1.txt")
+    l.push(std.utf16.utf8_to_utf16("a.txt"), 0, 6, 200)
+    l.files.push("C:\\$$Recycle.Bin\\S-1\\$$R2.txt")
+    l.folders.push("D:\\")
+    l.push(std.utf16.utf8_to_utf16("b"), ATTR_DIR, 7, 300)
+    l.files.push("D:\\$$Recycle.Bin\\S-1\\$$R3")
+    l.arrange(lower(l.names), Rules { key: .Date, desc: true }, [], [])
+    assert l.order == [2, 1, 0] || l.order == [2, 0, 1]
+    assert l.name(1) == "a.txt" && l.full(1) == "C:\\$$Recycle.Bin\\S-1\\$$R2.txt" && l.first_path(1) == "C:\\Users\\me\\a.txt"
+    assert l.place(0) == "C:\\Users\\me" && l.place(2) == "D:\\" && l.first_path(2) == "D:\\b"
+    // Two files of the same name are told apart.
+    assert l.row_of(l.key(0)) == .Some(2) && l.row_of(l.key(1)) == .Some(1) && l.rows_of([l.key(0), l.key(2)]) == [0, 2]
+    // It's a tab, but no folder.
+    assert tab_title(BIN) == "Recycle Bin" && near_folder(BIN).is_empty() && shown_folder(BIN).is_empty() && path_above(BIN).is_none()
+    assert crumbs_of(BIN).len() == 1 && !is_search(BIN) && typed_path(BIN, "").is_none()
+    let kept = Settings.new()
+    kept.tabs.push(BIN.clone())
+    kept.remember_sort(BIN, .Size, false)
+    let back = Settings.decode(kept.encode())
+    assert back.tabs == [BIN] && back.sorts.len() == 1 && back.sorts[0].path == BIN && back.sorts[0].key == .Size
+}
+
+test "Properties says how much, how many and what's allowed in plain words" {
+    assert long_size(1, 0) == "1 byte" && long_size(1023, 0) == "1,023 bytes" && long_size(1_468_007, 0) == "1.4 MB (1,468,007 bytes)"
+    assert long_size(1000, 1) == "1.0 kB (1,000 bytes)" && long_size(5_000_000, 2) == "5,000,000 bytes" && long_size(0, 0) == "0 bytes"
+    assert contents_text(0, 0) == "Nothing" && contents_text(1, 0) == "1 file" && contents_text(0, 2) == "2 folders" && contents_text(1234, 1) == "1,234 files, 1 folder"
+    assert access_text(0x1F_01FF) == "Full control" && access_text(0x13_01BF) == "Open and change" && access_text(0x12_00A9) == "Open, but not change" && access_text(0) == "None"
+}
+
+test "Properties shows what fits what it's about" {
+    let file = Props { main: 0, paths: ["C:\\a\\x.txt"] }
+    assert file.parts().contains(.Program) && file.parts().contains(.ReadOnly) && file.parts().contains(.More) && !file.parts().contains(.Contains)
+    let program = Props { main: 0, paths: ["C:\\a\\X.EXE"] }
+    assert !program.parts().contains(.Program)
+    let folder = Props { main: 0, kind: .Folder, paths: ["C:\\a"] }
+    assert folder.parts().contains(.Contains) && !folder.parts().contains(.ReadOnly) && folder.parts().contains(.Hidden) && folder.place() == "C:\\"
+    let several = Props { main: 0, kind: .Several, paths: ["C:\\a\\x", "C:\\b\\x"] }
+    assert several.place() == "Different folders" && !several.parts().contains(.More) && !several.parts().contains(.Owner)
+    // From the Recycle Bin: where it was, and nothing to change but putting it back.
+    let gone = Props { main: 0, bin: true, paths: ["C:\\$$Recycle.Bin\\S\\$$R1.txt"], first: ["C:\\a\\x.txt"] }
+    assert gone.place() == "C:\\a" && gone.parts().contains(.Restore) && gone.parts().contains(.Deleted) && !gone.parts().contains(.Hidden) && !gone.parts().contains(.More)
+    // Tab goes round everything that can be pressed, both ways.
+    let p = Props { main: 0, paths: ["C:\\a\\x.txt"], spots: [(Rect {}, .Place), (Rect {}, .Copy), (Rect {}, .Rule), (Rect {}, .Hidden), (Rect {}, .More)] }
+    assert p.after(.None, false) == .Copy && p.after(.Copy, false) == .Hidden && p.after(.More, false) == .Copy && p.after(.None, true) == .More && p.after(.Copy, true) == .More
+}

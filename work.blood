@@ -32,7 +32,7 @@ pub struct ListJob {
 
 pub struct ListDone { id: u64, listing: Listing, watch: bool, ms: u64, rules: Rules, query: str, grouped: bool }
 
-/// `dir` is the listing's path. For search results, `names` are full paths.
+/// `dir` is the listing's path. For search results and the Recycle Bin, `names` are full paths.
 pub struct IconJob { hwnd: u64, dir: str, names: Vec<str> }
 
 pub struct IconsDone { dir: str, icons: Vec<(str, i32)> }
@@ -54,6 +54,8 @@ pub shareable extern service Threads {
     fn text_thread() -> std.ffi.CFn<fn(u64) -> u32>;
     @c_symbol("bf_find_thread")
     fn find_thread() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bf_facts_thread")
+    fn facts_thread() -> std.ffi.CFn<fn(u64) -> u32>;
 }
 
 /// Reads the first lines of a text file for the preview pane.
@@ -77,16 +79,16 @@ pub fn text_thread(param: u64) -> u32 {
 @c_fn("bf_list_thread")
 pub fn list_thread(param: u64) -> u32 {
     let .Some(job) = std.hot.try_box_into_inner<ListJob>(param) else { return 1 }
-    provide { Win } { list_in_background(move job) }
+    provide { Win, std.Unsafe } { list_in_background(move job) }
     0
 }
 
-fn list_in_background(move job: ListJob) needs { Win } {
+fn list_in_background(move job: ListJob) needs { Win, std.Unsafe } {
     let started = Win.get_tick_count()
     // Watching starts before reading, so a change made meanwhile isn't missed. This watch can't be
     // handed to the window: Windows cancels it, which looks like a change, when this thread ends.
     let watch = if job.watch && !can_unplug(job.path) { watch_folder(job.path) } else { 0 }
-    let listing = read_folder(job.path)
+    let listing = if job.path == BIN { read_bin() } else { read_folder(job.path) }
     let fold = fold_units(listing.names)
     listing.arrange(fold, job.rules, fold_text(job.query), job.bounds)
     let ms = Win.get_tick_count() - started
@@ -134,7 +136,7 @@ pub fn icon_thread(param: u64) -> u32 {
         let icons: Vec<(str, i32)> = []
         for n in job.names {
             let info = ShFileInfoW {}
-            if Win.sh_get_file_info(wide(if is_search(job.dir) { n.clone() } else { join_path(job.dir, n) }), 0, mut info, 696, 0x4001) != 0 {
+            if Win.sh_get_file_info(wide(if is_search(job.dir) || job.dir == BIN { n.clone() } else { join_path(job.dir, n) }), 0, mut info, 696, 0x4001) != 0 {
                 icons.push((n.clone(), info.index))
             }
         }

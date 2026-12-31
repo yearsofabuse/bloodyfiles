@@ -107,6 +107,8 @@ fn menu_glyph(id: i32) -> u16 {
         CMD_NEW_FILE => 0xE8A5
         CMD_REFRESH => 0xE72C
         CMD_HIDDEN => 0xE7B3
+        CMD_RESTORE => 0xE7A7
+        CMD_EMPTY => 0xEA99
         _ => 0
     }
 }

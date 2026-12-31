@@ -82,8 +82,10 @@ pub struct Ui {
     /// Whether the tab in front shows Settings, or search results.
     page: bool = false
     found: bool = false
-    /// What Windows is told the third column is called: "Type", then "Folder".
-    titles: [std.ffi.MutPtr<u16>; 2] = [std.ffi.MutPtr.null<u16>(), std.ffi.MutPtr.null<u16>()]
+    /// Or the Recycle Bin.
+    bin: bool = false
+    /// What Windows is told the second and third columns are called: `column_title`s.
+    titles: [std.ffi.MutPtr<u16>; 5] = [std.ffi.MutPtr.null<u16>(); 5]
     prefs: Prefs = Prefs {}
     /// The accent color for this theme, and Windows' own.
     accent: u32 = 0
@@ -285,6 +287,14 @@ pub fn skin_of(ui: Ui) -> Skin {
 
 /// Works out the accent color again, after the theme or the setting changed.
 pub fn Ui.recolor(mut ui: Ui) { ui.accent = accent_of(ui.prefs.get(P_ACCENT), ui.system_accent, ui.dark) }
+
+/// Whether the third column says which folder a file is from. Usually it says its type.
+pub fn Ui.has_folders(ui: Ui) -> bool { ui.found || ui.bin }
+
+/// The titles of the date column and the one after it, as places in this list.
+pub fn column_titles() -> Vec<str> { ["Date modified", "Date deleted", "Type", "Folder", "Original location"] }
+pub fn Ui.date_title(ui: Ui) -> u64 { if ui.bin { 1 } else { 0 } }
+pub fn Ui.kind_title(ui: Ui) -> u64 { if ui.bin { 4 } else if ui.found { 3 } else { 2 } }
 
 pub fn Ui.px(ui: Ui, n: i32) -> i32 { (n * ui.dpi.to_i32() + 48) / 96 }
 
@@ -568,7 +578,7 @@ fn App.paint_tabs(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, s
         let shows_close = (w > ui.px(80) || (active && w > ui.px(56))) && (closes == 0 || (closes == 1 && active))
         let label = Rect { left: r.left + ui.px(12), right: if shows_close { close.left - ui.px(2) } else { r.right - ui.px(8) }, ..r }
         if w > ui.px(110) {
-            v.glyph(ui.glyphs, if here == PAGE { 0xE713 } else if is_search(here) { 0xE721 } else { 0xE8B7 }, Rect { right: label.left + ui.px(18), ..label }, if active { s.icon } else { s.dim })
+            v.glyph(ui.glyphs, if here == PAGE { 0xE713 } else if here == BIN { 0xE74D } else if is_search(here) { 0xE721 } else { 0xE8B7 }, Rect { right: label.left + ui.px(18), ..label }, if active { s.icon } else { s.dim })
             label.left += ui.px(25)
         }
         v.text(ui.font, tab_title(here), label, if active { s.text } else { s.dim }, 0)
@@ -680,6 +690,13 @@ fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx,
         let label = if find.everywhere { "Whole PC" } else { "This folder" }
         new.right = row.left + text_width(v.dc, ui.font, label) + ui.px(62)
         a.tool(v, new, CMD_SCOPE, 0xE721, label, true, false, s)
+    } else if ui.bin {
+        // Files here can only go back or go for good.
+        new.right = row.left + text_width(v.dc, ui.font, "Restore") + ui.px(48)
+        a.tool(v, new, CMD_RESTORE, 0xE7A7, "Restore", a.selected > 0, false, s)
+        let left = new.right + ui.px(4)
+        new = Rect { left, right: left + text_width(v.dc, ui.font, "Empty") + ui.px(48), ..row }
+        a.tool(v, new, CMD_EMPTY, 0xEA99, "Empty", a.listing.entries.len() > 0, false, s)
     } else {
         a.tool(v, new, CMD_NEW, 0xE710, "New", true, false, s)
     }
@@ -689,9 +706,10 @@ fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx,
     let any = a.selected > 0
     let buttons: Vec<(i32, u16, bool)> = [
         (CMD_CUT, 0xE8C6, any), (CMD_COPY, 0xE8C8, any), (CMD_PASTE, 0xE77F, a.can_paste), (CMD_RENAME, 0xE8AC, a.selected == 1)
-        (CMD_DELETE, 0xE74D, any), (CMD_PROPERTIES, 0xE946, true), (CMD_MENU, 0xE712, true)
+        (CMD_DELETE, 0xE74D, any), (CMD_PROPERTIES, 0xE946, any || !ui.has_folders()), (CMD_MENU, 0xE712, true)
     ]
     for b in buttons {
+        if ui.bin && !works_in_bin(b.0) { continue }
         let r = Rect { left: x, right: x + ui.px(34), ..row }
         a.tool(v, r, b.0, b.1, "", b.2, false, s)
         x += ui.px(36)
@@ -702,7 +720,7 @@ fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx,
     if sort.left > x { a.tool(v, sort, CMD_SORT, 0xE8CB, "Sort", true, false, s) }
 }
 
-/// One toolbar button. With a label, it also gets the little arrow of a menu.
+/// One toolbar button. With a label, it also gets the little arrow of a menu, if it opens one.
 fn App.tool(mut a: App, v: Canvas, r: Rect, command: i32, glyph: u16, label: str, enabled: bool, on: bool, s: Skin) needs { Win, Gfx, std.Unsafe } {
     let ui = a.ui
     let hit = Hit.Tool(command)
@@ -715,8 +733,9 @@ fn App.tool(mut a: App, v: Canvas, r: Rect, command: i32, glyph: u16, label: str
         v.glyph(ui.glyphs, glyph, r, ink)
         return
     }
-    v.glyph(ui.glyphs, glyph, Rect { left: r.left + ui.px(6), right: r.left + ui.px(30), ..r }, s.icon)
+    v.glyph(ui.glyphs, glyph, Rect { left: r.left + ui.px(6), right: r.left + ui.px(30), ..r }, if enabled { s.icon } else { s.faint })
     v.text(ui.font, label, Rect { left: r.left + ui.px(34), ..r }, ink, 0)
+    if command == CMD_RESTORE || command == CMD_EMPTY { return }
     v.glyph(ui.tiny_glyphs, 0xE70D, Rect { left: r.right - ui.px(22), right: r.right - ui.px(6), ..r }, s.dim)
 }
 
@@ -757,10 +776,7 @@ fn App.paint_side(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, s
         }
         if p.used > 0 {
             let bar = Rect { left: label.left, top: r.top + ui.px(31), right: r.right - ui.px(10), bottom: r.top + ui.px(34) }
-            v.shape(bar, ui.round(2), s.active, 0)
-            // A drive that's nearly full says so in red, whatever the accent.
-            let ink = if p.used >= 920 { if ui.dark { 0xFFFF_6369 } else { 0xFFC6_282F } } else { s.accent }
-            v.shape(Rect { right: bar.left + larger(bar.width() * p.used.to_i32() / 1000, ui.px(3)), ..bar }, ui.round(2), ink, 0)
+            v.meter(ui, bar, p.used.to_i32(), s)
         }
         v.text(ui.font, p.label, label, s.text, 0)
         a.side_hits.push(HitBox { rect: r, hit: .Place(i) })
@@ -770,18 +786,25 @@ fn App.paint_side(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, s
     // Whatever scrolled down this far is covered up again.
     v.clear(l.foot, s.base)
     v.fill(Rect { left: left + ui.px(6), top: l.foot.top, right: right - ui.px(6), bottom: l.foot.top + 1 }, s.line)
-    let fixed: Vec<(Hit, u16, str)> = [(Hit.Bin, 0xE74D, "Recycle Bin"), (Hit.Settings, 0xE713, "Settings")]
+    let fixed: Vec<(Hit, u16, str)> = [(Hit.Bin, 0xE74D, BIN_TITLE), (Hit.Settings, 0xE713, "Settings")]
     y = l.foot.top + ui.px(7)
     for f in fixed {
         if f.0 == .Bin && !ui.prefs.on(P_BIN) { continue }
         let r = Rect { left, top: y, right, bottom: y + ui.px(32) }
-        let open = f.0 == .Settings && ui.page
+        let open = if f.0 == .Settings { ui.page } else { ui.bin }
         a.paint_row_state(v, r, f.0, open, false, s)
         v.glyph(ui.glyphs, f.1, Rect { left: r.left + ui.px(6), right: r.left + ui.px(32), ..r }, if open { s.icon } else { s.dim })
         v.text(ui.font, f.2, Rect { left: r.left + ui.px(38), ..r }, s.text, 0)
         a.side_hits.push(HitBox { rect: r, hit: f.0 })
         y += ui.px(34)
     }
+}
+
+/// How full a drive is, out of 1000. One that's nearly full says so in red, whatever the accent.
+pub fn Canvas.meter(v: Canvas, ui: Ui, r: Rect, used: i32, s: Skin) needs { Gfx, std.Unsafe } {
+    v.shape(r, ui.round(2), s.active, 0)
+    let ink = if used >= 920 { if ui.dark { 0xFFFF_6369 } else { 0xFFC6_282F } } else { s.accent }
+    v.shape(Rect { right: r.left + larger(r.width() * used / 1000, ui.px(3)), ..r }, ui.round(2), ink, 0)
 }
 
 fn App.paint_preview(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
@@ -797,7 +820,7 @@ fn App.paint_preview(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, s
         v.text(ui.font, message, Rect { top: spot.bottom - ui.px(34), ..spot }, s.dim, DT_CENTER)
         return
     }
-    let facts: Vec<(str, str)> = if ui.prefs.on(P_FACTS) { [("Type", p.kind.clone()), ("Size", p.size.clone()), ("Modified", p.when.clone())] } else { [] }
+    let facts: Vec<(str, str)> = if ui.prefs.on(P_FACTS) { [("Type", p.kind.clone()), ("Size", p.size.clone()), (if ui.bin { "Deleted" } else { "Modified" }, p.when.clone())] } else { [] }
     // The words need this much, and the picture or text gets the rest.
     let need = ui.px(68 + 25 * facts.len().to_i32())
     let most = if p.text.is_empty() { ui.px(230) } else { r.height() }
@@ -853,6 +876,14 @@ fn App.search_status(a: App) -> str {
     out
 }
 
+/// How much room the Recycle Bin takes up, for after how many files are in it.
+fn App.bin_size(a: App) -> str {
+    if !a.ui.bin || a.listing.entries.len() == 0 { return "" }
+    let bytes: u64 = 0
+    for e in a.listing.entries { bytes += e.size }
+    ", ${a.ui.size(bytes)}"
+}
+
 fn App.paint_status(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
     let ui = a.ui
     if !ui.prefs.on(P_STATUS) { return }
@@ -865,7 +896,7 @@ fn App.paint_status(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, st
         error_text(a.listing.error)
     } else {
         let shown = a.listing.order.len()
-        if clean_path(a.query).is_some() { "Press Enter to go there" } else if a.query.trim().is_empty() { plural(shown, "item", "items") } else { "${plural(shown, "match", "matches")} for “${a.query}”" }
+        if clean_path(a.query).is_some() { "Press Enter to go there" } else if a.query.trim().is_empty() { "${plural(shown, "item", "items")}${a.bin_size()}" } else { "${plural(shown, "match", "matches")} for “${a.query}”" }
     }
     v.text(ui.small, left, area.inset(ui.px(14), 0), s.dim, 0)
     if a.selected > 0 {

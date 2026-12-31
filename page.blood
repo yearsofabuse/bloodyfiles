@@ -6,7 +6,7 @@ namespace bloodyfiles
 /// The path of a tab that shows Settings. No folder's path looks like it.
 pub const PAGE: str = "|settings"
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.6.0"
 
 pub struct Page {
     /// Which page is open, as a place in `page_list`.
@@ -35,7 +35,7 @@ fn on_page(h: u64) -> bool needs { Win } { std.hot.try_with_box<App, bool>(state
 /// What a tab is called.
 pub fn tab_title(path: str) -> str {
     if search_of(path) is .Some(s) { return s.words }
-    if path == PAGE { "Settings" } else { leaf_name(path) }
+    if path == PAGE { "Settings" } else if path == BIN { BIN_TITLE } else { leaf_name(path) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -305,11 +305,7 @@ fn App.paint_item(a: App, v: Canvas, it: Item, s: Skin) needs { Win, Gfx, std.Un
         .Switch => {
             let on = ui.prefs.on(id)
             v.text(ui.small, if on { "On" } else { "Off" }, Rect { left: spot.left - ui.px(36), right: spot.left - ui.px(9), ..line }, s.dim, DT_RIGHT)
-            let round = ui.pill(spot.height())
-            v.shape(spot, round, if on { s.accent } else { s.field }, if on { 0 } else { s.dim })
-            let size = ui.px(if on { 14 } else { 12 })
-            let x = if on { spot.right - ui.px(3) - size } else { spot.left + ui.px(4) }
-            v.shape(Rect { left: x, right: x + size, ..spot.middle(size, size) }, ui.pill(size), if on { s.on_accent } else { s.dim }, 0)
+            v.switch(ui, spot, on, s)
         }
         .Choice(options) => {
             v.shape(spot, ui.round(6), s.field, s.field_edge)
@@ -319,8 +315,8 @@ fn App.paint_item(a: App, v: Canvas, it: Item, s: Skin) needs { Win, Gfx, std.Un
             v.text(ui.font, label, Rect { left: spot.left + ui.px(12), right: spot.right - ui.px(28), ..spot }, s.text, 0)
             v.glyph(ui.tiny_glyphs, 0xE70D, Rect { left: spot.right - ui.px(28), right: spot.right - ui.px(8), ..spot }, s.dim)
         }
-        .Button(label) => a.paint_button(v, spot, label, hot, s)
-        .Folder => a.paint_button(v, spot, "Choose…", hot, s)
+        .Button(label) => v.button(ui, spot, label, hot, s.field_edge, s)
+        .Folder => v.button(ui, spot, "Choose…", hot, s.field_edge, s)
         .Accent => {
             let now = ui.prefs.get(P_ACCENT)
             for i in 0..ACCENTS {
@@ -355,10 +351,17 @@ fn App.paint_item(a: App, v: Canvas, it: Item, s: Skin) needs { Win, Gfx, std.Un
     }
 }
 
-fn App.paint_button(a: App, v: Canvas, r: Rect, label: str, hot: bool, s: Skin) needs { Win, Gfx, std.Unsafe } {
-    v.shape(r, a.ui.round(6), s.field, s.field_edge)
-    if hot { v.shape(r, a.ui.round(6), s.hover, 0) }
-    v.text(a.ui.font, label, r, s.text, DT_CENTER)
+fn Canvas.button(v: Canvas, ui: Ui, r: Rect, label: str, hot: bool, edge: u32, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    v.shape(r, ui.round(6), s.field, edge)
+    if hot { v.shape(r, ui.round(6), s.hover, 0) }
+    v.text(ui.font, label, r, s.text, DT_CENTER)
+}
+
+fn Canvas.switch(v: Canvas, ui: Ui, r: Rect, on: bool, s: Skin) needs { Gfx, std.Unsafe } {
+    v.shape(r, ui.pill(r.height()), if on { s.accent } else { s.field }, if on { 0 } else { s.dim })
+    let size = ui.px(if on { 14 } else { 12 })
+    let x = if on { r.right - ui.px(3) - size } else { r.left + ui.px(4) }
+    v.shape(Rect { left: x, right: x + size, ..r.middle(size, size) }, ui.pill(size), if on { s.on_accent } else { s.dim }, 0)
 }
 
 fn App.paint_about(a: App, v: Canvas, r: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {

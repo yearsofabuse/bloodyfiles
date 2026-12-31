@@ -43,17 +43,21 @@ pub fn load_places(pins: Vec<str>, prefs: Prefs) -> Vec<Place> needs { Win, std.
     out
 }
 
-fn drive_place(index: u32, prefs: Prefs) -> Place needs { Win } {
-    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    let letter = sub(letters, index.to_u64(), index.to_u64() + 1)
-    let root = "$letter:\\"
-    let kind = Win.get_drive_type(wide(root))
-    let label = match kind {
+fn drive_kind(kind: u32) -> str {
+    match kind {
         2 => "USB drive"
         4 => "Network drive"
         5 => "Disc drive"
         _ => "Local disk"
     }
+}
+
+fn drive_place(index: u32, prefs: Prefs) -> Place needs { Win } {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let letter = sub(letters, index.to_u64(), index.to_u64() + 1)
+    let root = "$letter:\\"
+    let kind = Win.get_drive_type(wide(root))
+    let label = drive_kind(kind)
     let detail = ""
     let used: u32 = 0
     // Asking a network or disc drive could hang the window, so only local disks say more.

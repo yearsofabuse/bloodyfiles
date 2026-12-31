@@ -27,9 +27,9 @@ pub fn search_of(path: str) -> Option<Search> {
 }
 
 /// The folder a tab is about: the one it shows, or the one its search was started in. Nothing for
-/// Settings.
+/// Settings and the Recycle Bin.
 pub fn near_folder(path: str) -> str {
-    if path == PAGE { return "" }
+    if path == PAGE || path == BIN { return "" }
     match search_of(path) {
         .Some(s) => s.folder
         .None => path.clone()
@@ -37,16 +37,18 @@ pub fn near_folder(path: str) -> str {
 }
 
 /// The folder a tab shows, or nothing when it isn't one that files can be put in.
-pub fn shown_folder(path: str) -> str { if path == PAGE || is_search(path) { "" } else { path.clone() } }
+pub fn shown_folder(path: str) -> str { if path == PAGE || path == BIN || is_search(path) { "" } else { path.clone() } }
 
 /// Where the Up button goes, if anywhere. From a search, that's the folder it was started in.
 pub fn path_above(path: str) -> Option<str> {
+    if path == BIN { return .None }
     if search_of(path) is .Some(s) { return .Some(s.folder) }
     parent_path(path)
 }
 
 /// The address bar's parts. The first one of a search goes nowhere.
 pub fn crumbs_of(path: str) -> Vec<Crumb> {
+    if path == BIN { return [Crumb { label: BIN_TITLE, path: "" }] }
     let .Some(s) = search_of(path) else { return crumbs(path) }
     let out: Vec<Crumb> = [Crumb { label: "Search", path: "" }]
     if s.everywhere {

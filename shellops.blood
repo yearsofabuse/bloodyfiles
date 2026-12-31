@@ -5,7 +5,8 @@
 namespace bloodyfiles
 
 pub struct Job {
-    /// copy, move, paste-move, recycle, delete, open, terminal, bin, thumb, pick, menu or properties
+    /// copy, move, paste-move, recycle, delete, open, terminal, thumb, pick, menu or properties, and for
+    /// the Recycle Bin restore, unbin (delete for good) or empty
     verb: str
     /// The destination folder, or `x,y` for `menu`.
     arg: str
@@ -76,6 +77,11 @@ pub struct InvokeInfo {
 @derive(Copy)
 pub struct BitmapFacts { kind: i32 = 0, width: i32 = 0, height: i32 = 0, stride: i32 = 0, planes: u16 = 0, bits: u16 = 0, at: u64 = 0 }
 
+/// `STRRET`
+@repr(C)
+@derive(Copy)
+pub struct ShellName { kind: u32 = 0, data: [u64; 33] = [0; 33] }
+
 pub shareable extern service Shell {
     fn ole_initialize(reserved: u64) -> i32 = "OleInitialize"
     fn ole_flush_clipboard() -> i32 = "OleFlushClipboard"
@@ -93,6 +99,8 @@ pub shareable extern service Shell {
     fn get_bitmap(bitmap: u64, n: i32, mut out: BitmapFacts) -> i32 = "GetObjectW"
     fn get_pixels(dc: u64, bitmap: u64, first: u32, lines: u32, to: u64, mut info: BitmapInfo, usage: u32) -> i32 = "GetDIBits"
     fn execute(mut info: ExecInfo) -> i32 = "ShellExecuteExW"
+    fn empty_bin(owner: u64, root: u64, flags: u32) -> i32 = "SHEmptyRecycleBinW"
+    fn read_name(mut name: ShellName, id: u64, @ptr mut buf: [u16], n: u32) -> i32 = "StrRetToBufW"
     fn create_thread_ref(count: std.ffi.MutPtr<i32>, mut out: u64) -> i32 = "SHCreateThreadRef"
     fn set_process_ref(unknown: u64) = "SHSetInstanceExplorer"
     fn heap_alloc_i32(heap: u64, flags: u32, n: u64) -> std.ffi.MutPtr<i32> = "HeapAlloc"
@@ -103,6 +111,9 @@ pub shareable extern service Com {
     @indirect fn release(f: u64, this: u64) -> u32
     @indirect fn query(f: u64, this: u64, iid: Guid, mut out: u64) -> i32
     @indirect fn plain(f: u64, this: u64) -> i32
+    @indirect fn list_items(f: u64, this: u64, hwnd: u64, kinds: u32, mut out: u64) -> i32
+    @indirect fn next_item(f: u64, this: u64, n: u32, mut id: u64, got: u64) -> i32
+    @indirect fn name_of(f: u64, this: u64, id: u64, kind: u32, mut out: ShellName) -> i32
     @indirect fn set_flags(f: u64, this: u64, flags: u32) -> i32
     @indirect fn transfer(f: u64, this: u64, item: u64, dest: u64, name: u64, sink: u64) -> i32
     @indirect fn remove(f: u64, this: u64, item: u64, sink: u64) -> i32
@@ -175,9 +186,10 @@ pub fn run_job(job: Job, terminal: i32) -> u8 needs { Win, Shell, Com, ShellCall
         "open" => open_files(job.paths)
         "terminal" => open_terminal(job.arg, terminal)
         "pick" => choose_folder(job)
-        "bin" => open_files(["shell:RecycleBinFolder"])
+        // Without asking, as the window has.
+        "empty" => Shell.empty_bin(0, 0, 1) >= 0
         "thumb" => send_thumbnail(job)
-        "menu" | "properties" => shell_menu(job)
+        "menu" | "properties" | "restore" | "unbin" => shell_menu(job)
         _ => false
     }
     if job.verb == "paste-move" && ok && Win.open_clipboard(0) != 0 {
@@ -372,8 +384,40 @@ fn context_menu(paths: Vec<str>, dir: str, hwnd: u64) -> u64 needs { Shell, Com,
     if hr < 0 { 0 } else { out }
 }
 
-/// Shows Windows' full right-click menu at the pointer and runs what was picked, or opens the
-/// Properties window. Waits until windows the command opened in this process have closed.
+/// The menu object for files in the Recycle Bin, given where they are now. Those from the bin itself
+/// know how to go back, and take their `$I` file with them when they're deleted.
+fn bin_context(paths: Vec<str>, hwnd: u64) -> u64 needs { Win, Shell, Com, std.Unsafe } {
+    let whole: u64 = 0
+    if Shell.parse_name(wide("shell:RecycleBinFolder"), 0, mut whole, 0, 0) < 0 { return 0 }
+    let bin: u64 = 0
+    let _ = Shell.bind_to_object(0, whole, 0, IID_SHELL_FOLDER, mut bin)
+    Win.co_task_mem_free(whole)
+    if bin == 0 { return 0 }
+    defer release(bin)
+    let list: u64 = 0
+    // Folders, files, hidden ones and Windows' own
+    if Com.list_items(method(bin, 4), bin, hwnd, 0x1_00E0, mut list) != 0 { return 0 }
+    defer release(list)
+    let wanted: Set<str> = Set.new()
+    for p in paths { let _ = wanted.insert(std.text.ascii_lower_str(p)) }
+    let items: Vec<u64> = []
+    let buf: Vec<u16> = Vec.filled(2048, 0)
+    while items.len() < paths.len() {
+        let id: u64 = 0
+        if Com.next_item(method(list, 3), list, 1, mut id, 0) != 0 { break }
+        let name = ShellName {}
+        // SHGDN_FORPARSING: where the file is.
+        let named = Com.name_of(method(bin, 11), bin, id, 0x8000, mut name) >= 0 && Shell.read_name(mut name, id, mut buf, 2048) >= 0
+        if named && wanted.contains(std.text.ascii_lower_str(from_wide(buf))) { items.push(id) } else { Win.co_task_mem_free(id) }
+    }
+    let out: u64 = 0
+    if items.len() > 0 { let _ = Com.ui_object(method(bin, 10), bin, hwnd, items.len().to_u32(), items, IID_CONTEXT_MENU, 0, mut out) }
+    for id in items { Win.co_task_mem_free(id) }
+    out
+}
+
+/// Shows Windows' full right-click menu at the pointer and runs what was picked, or runs the command
+/// that the job stands for. Waits until windows the command opened in this process have closed.
 fn shell_menu(job: Job) -> bool needs { Win, Shell, Com, ShellCallbacks, std.Unsafe } {
     let inst = Win.get_module_handle(0)
     let class = wide_static("bloodyfiles.menu")
@@ -386,7 +430,13 @@ fn shell_menu(job: Job) -> bool needs { Win, Shell, Com, ShellCallbacks, std.Uns
     if hwnd == 0 { return false }
     let parts = job.arg.split("|")
     let dir = if parts.len() > 1 { parts[1].clone() } else { "" }
-    let menu_object = context_menu(job.paths, dir, hwnd)
+    let command = match job.verb {
+        "properties" => "properties"
+        "restore" => "undelete"
+        "unbin" => "delete"
+        _ => ""
+    }
+    let menu_object = if job.verb == "restore" || job.verb == "unbin" { bin_context(job.paths, hwnd) } else { context_menu(job.paths, dir, hwnd) }
     if menu_object == 0 { return false }
     // Windows counts the property sheets and copy windows it opens on this reference.
     let count = Shell.heap_alloc_i32(Win.get_process_heap(), 8, 8)
@@ -399,9 +449,9 @@ fn shell_menu(job: Job) -> bool needs { Win, Shell, Com, ShellCallbacks, std.Uns
     let at = Point {}
     let _ = Win.get_cursor_pos(mut at)
     let info = InvokeInfo { cb: std.mem.size_of<InvokeInfo>().to_u32(), mask: 0x4000 | 0x2000_0000, hwnd, verb: 0, verb_w: 0, at }
-    if job.verb == "properties" {
-        info.verb = std.ffi.MutPtr.raw(ansi_static("properties"))
-        info.verb_w = wide_static("properties").raw()
+    if !command.is_empty() {
+        info.verb = std.ffi.MutPtr.raw(ansi_static(command))
+        info.verb_w = wide_static(command).raw()
     } else {
         let menu3: u64 = 0
         if Com.query(method(menu_object, 0), menu_object, IID_CONTEXT_MENU3, mut menu3) >= 0 {

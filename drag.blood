@@ -76,7 +76,8 @@ struct DropTable {
 /// Drags the selected files. Returns once they've been dropped, or the drag was given up.
 fn drag_out(h: u64) needs { Win, Shell, Com, Threads, std.Unsafe } {
     let (paths, _) = selected_paths(h)
-    if paths.len() == 0 { return }
+    // In the Recycle Bin files go by other names, which they'd keep.
+    if paths.len() == 0 || ui_of(h).bin { return }
     // Files from many folders, as a search finds, are given by their place under the desktop, which
     // everything is under. Windows writes that one as an empty list.
     let together = same_parent(paths)
@@ -256,22 +257,19 @@ fn end_drag(h: u64) -> Drag needs { Win } {
     drag
 }
 
-/// What `drop_path` answers for the Recycle Bin. No path looks like it.
-const BIN: str = "|bin"
-
 /// The folder files would go to, `BIN`, or nothing.
 fn App.drop_path(a: App, d: Drop) -> str needs { Win, std.Unsafe } {
     let here = a.tabs[a.current].path.clone()
     match d {
         .None => ""
-        .Here => if a.listing.error == 0 { shown_folder(here) } else { "" }
+        .Here => if here == BIN { BIN } else if a.listing.error == 0 { shown_folder(here) } else { "" }
         .Row(r) => match a.listing.entry_at(r) {
             .Some(e) => a.listing.full(e)
             .None => ""
         }
         .On(hit) => match hit {
             .Place(i) => if i < a.places.len() { a.places[i].path.clone() } else { "" }
-            .Tab(i) => if i < a.tabs.len() { shown_folder(a.tabs[i].path) } else { "" }
+            .Tab(i) => if i >= a.tabs.len() { "" } else if a.tabs[i].path == BIN { BIN } else { shown_folder(a.tabs[i].path) }
             .Crumb(i) => {
                 let parts = crumbs_of(here)
                 if i < parts.len() { parts[i].path.clone() } else { "" }
@@ -304,7 +302,7 @@ fn drag_over(h: u64, keys: u32, at: u64, allowed: u32) -> u32 needs { Win, Shell
         let over: Drop = .Here
         if row >= 0 {
             if a.listing.entry_at(row.to_u64()) is .Some(e) {
-                if a.listing.entries[e].is_dir() { over = .Row(row.to_u64()) }
+                if a.listing.entries[e].is_dir() && !ui.bin { over = .Row(row.to_u64()) }
             }
         }
         // Dropping a folder on itself does nothing, so treat it as the space around it.

@@ -6,11 +6,11 @@
 
 **A small, native file explorer for Windows 11, written in [Blood](https://github.com/anomalyco/blood).**
 
-Tabs, fast search, glass, a preview pane and 76 settings, in one 893 KB program that uses about 3.5 MB of memory.
+Tabs, fast search, glass, a preview pane and 76 settings, in one 983 KB program that uses about 3.5 MB of memory.
 
-[![Version 0.5.0](https://img.shields.io/badge/version-0.5.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 0.6.0](https://img.shields.io/badge/version-0.6.0-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
-[![893 KB](https://img.shields.io/badge/size-893_KB-2ea043?style=flat-square)](#small-on-purpose)
+[![983 KB](https://img.shields.io/badge/size-983_KB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
 [![MIT license](https://img.shields.io/badge/license-MIT-6e7781?style=flat-square)](LICENSE)
 
@@ -22,14 +22,14 @@ Tabs, fast search, glass, a preview pane and 76 settings, in one 893 KB program 
 
 ## Small on purpose
 
-| | bloodyfiles 0.5.0 |
+| | bloodyfiles 0.6.0 |
 |:--|--:|
 | Memory in a normal folder | **3.5 MB** |
 | Memory in a folder of 100,000 files | **12.1 MB** |
 | Memory while searching the whole PC | **5 to 8 MB** |
 | Time to open those 100,000 files | **0.2 to 0.35 s** |
 | CPU while idle | **0 ms** |
-| Program size | **893 KB** |
+| Program size | **983 KB** |
 
 Measured on one Windows 11 PC. Memory is the private working set. The highest reading was about 30 MB, after refreshing those 100,000 files 18 times with every one of them selected.
 
@@ -57,6 +57,8 @@ Get-FileHash bloodyfiles.exe
 - **Preview pane.** Pictures, thumbnails and the start of text files, with optional line numbers.
 - **Groups by date.** Today, Yesterday, This week and so on, each of which folds away.
 - **Search by keywords, or go to a path.** One box does both, for this folder or the whole PC. [More below](#search).
+- **Recycle Bin in a tab.** See where each file was and when you deleted it, then restore it, delete it for good or empty the bin.
+- **Properties that match.** Size, dates, owner, what you're allowed to do, and switches for read-only and hidden. Folders are counted while you watch.
 - **A sidebar that's yours.** Pin folders, see how full each drive is, and hide what you don't use.
 - **Stays up to date.** Changes from other programs show up as they happen.
 - **Menus that match.** Right-click for the things you use most. Hold <kbd>Shift</kbd> for Windows' full menu, with everything other programs add.
@@ -73,6 +75,12 @@ Get-FileHash bloodyfiles.exe
 <td align="center">Black, for OLED screens</td>
 </tr>
 </table>
+
+<div align="center">
+<img src="docs/images/properties.png" width="440" alt="The Properties window for a picture, with its size, dates, owner and switches">
+<br>
+Properties, in the app's own colors
+</div>
 
 ## Search
 
@@ -119,6 +127,7 @@ Shortcuts, Advanced and About make up the other three.
 
 | Keys | What they do |
 |:--|:--|
+| <kbd>Ctrl</kbd> + <kbd>N</kbd> | New window |
 | <kbd>Ctrl</kbd> + <kbd>T</kbd> / <kbd>W</kbd> | New tab, close tab |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | Reopen the last tab you closed |
 | <kbd>Ctrl</kbd> + <kbd>Tab</kbd> | Next tab |
@@ -153,7 +162,7 @@ blood build bloodyfiles.main -o out/bloodyfiles.exe
 bloodyfiles talks to Win32 directly, with no UI framework and no browser engine. Three choices keep it small:
 
 - **Rows are drawn only when they're on screen.** Windows' own list control handles scrolling, selecting and the keyboard, and asks for each row as it needs it.
-- **Slow work stays off the window's thread.** Folders, icons and text previews are read in the background, so a slow disk doesn't hold up the window.
+- **Slow work stays off the window's thread.** Folders, icons, text previews and folder sizes are read in the background, so a slow disk doesn't hold up the window.
 - **Shell extensions run in a helper process.** Copying, deleting and the full right-click menu load other programs' code. That happens in a short-lived second process, so its memory and crashes stay out of the window.
 
 | File | What's in it |
@@ -171,6 +180,8 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 | `shellops.blood` | File jobs in the helper process |
 | `work.blood` | Background threads |
 | `places.blood` | Sidebar folders and drives |
+| `bin.blood` | Reading the Recycle Bin |
+| `props.blood`, `facts.blood` | The Properties window, and what it finds out in the background |
 | `win.blood` | The Win32 functions it uses |
 
 </details>

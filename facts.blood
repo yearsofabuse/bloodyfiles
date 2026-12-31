@@ -1,0 +1,276 @@
+/// What the Properties window says about files, gathered on a thread of its own: a folder can take a
+/// while to count, and a network drive to answer.
+namespace bloodyfiles
+
+/// The thread tells a Properties window what it knows so far.
+pub const WM_FACTS: u32 = 0x800D
+
+/// What the window is about. Several files can be from different folders.
+@derive(Copy, Eq)
+pub enum Subject { File, Folder, Drive, Several }
+
+pub struct Facts {
+    /// The first look is over, so the dates and attributes are known. And so is the counting.
+    looked: bool = false
+    done: bool = false
+    /// Something couldn't be opened, so there's more than these say.
+    missed: bool = false
+    files: u64 = 0
+    folders: u64 = 0
+    size: u64 = 0
+    /// The room they take up on the disk.
+    disk: u64 = 0
+    // For one file or folder
+    created: u64 = 0
+    written: u64 = 0
+    accessed: u64 = 0
+    owner: str = ""
+    access: str = ""
+    program: str = ""
+    /// The attributes that all of them have, and those that any has.
+    all: u32 = 0xFFFF_FFFF
+    any: u32 = 0
+    // For a drive
+    system: str = ""
+    total: u64 = 0
+    free: u64 = 0
+}
+
+pub struct FactsJob { hwnd: u64, paths: Vec<str>, kind: Subject }
+
+/// `GENERIC_MAPPING`: what reading, writing, running and everything mean for a file.
+@repr(C)
+@derive(Copy)
+pub struct AccessMap { read: u32 = 0x12_0089, write: u32 = 0x12_0116, run: u32 = 0x12_00A0, all: u32 = 0x1F_01FF }
+
+/// The attributes that programs may set: read-only, hidden, system, archive, temporary, offline, not
+/// indexed, and OneDrive's two for keeping a file on the disk or not.
+const MAY_SET: u32 = 0x18_3127
+pub const ATTR_READ_ONLY: u32 = 0x1
+
+
+@c_fn("bf_facts_thread")
+pub fn facts_thread(param: u64) -> u32 {
+    let .Some(job) = std.hot.try_box_into_inner<FactsJob>(param) else { return 1 }
+    provide { Win, std.Unsafe } {
+        // Windows looks up the program that opens a file through COM.
+        let _ = Win.co_initialize(0, 2)
+        gather(job)
+        Win.co_uninitialize()
+    }
+    0
+}
+
+/// Tells the window. `false` when it's gone, and there's no one left to count for.
+fn Facts.tell(f: Facts, hwnd: u64) -> bool needs { Win } {
+    let copy = std.hot.box_new_shared<Facts>(f.clone())
+    if Win.send_message(hwnd, WM_FACTS, copy, 0) == 1 { return true }
+    let _ = std.hot.try_box_drop<Facts>(copy)
+    false
+}
+
+fn gather(job: FactsJob) needs { Win, std.Unsafe } {
+    let f = Facts {}
+    if job.kind == .Drive {
+        f.look_at_drive(job.paths[0])
+        f.looked = true
+        f.done = true
+        let _ = f.tell(job.hwnd)
+        return
+    }
+    let below: Vec<str> = []
+    for p in job.paths { f.look_at(p, job.kind, mut below) }
+    f.looked = true
+    f.done = below.len() == 0
+    if !f.tell(job.hwnd) { return }
+    if job.kind != .Several {
+        f.look_at_rights(job.paths[0])
+        if job.kind == .File { f.program = program_for(job.paths[0]) }
+        if !f.tell(job.hwnd) { return }
+    }
+    if f.done { return }
+    let buf: Vec<u64> = Vec.filled(8192, 0)
+    let told = Win.get_tick_count()
+    loop {
+        let .Ok(dir) = try below.pop() else { break }
+        if !f.count_folder(dir, mut below, mut buf) { f.missed = true }
+        let now = Win.get_tick_count()
+        if now - told > 120 {
+            if !f.tell(job.hwnd) { return }
+            told = now
+        }
+    }
+    f.done = true
+    let _ = f.tell(job.hwnd)
+}
+
+/// Dates, attributes and sizes of one of the files. A folder is counted later, from `below`.
+fn Facts.look_at(mut f: Facts, path: str, kind: Subject, mut below: Vec<str>) needs { Win } {
+    let attrs: u32 = 0
+    let size: u64 = 0
+    let disk: u64 = 0
+    // FILE_READ_ATTRIBUTES. FILE_FLAG_BACKUP_SEMANTICS opens folders too, and a link itself is meant,
+    // not what it points to.
+    let file = Win.create_file(wide_path(path), 0x80, 7, 0, 3, 0x0220_0000, 0)
+    if file != std.u64.MAX {
+        // FILE_BASIC_INFO: when it was created, read, written and changed, and its attributes.
+        let basic: Vec<u64> = [0, 0, 0, 0, 0]
+        if Win.get_file_info(file, 0, mut basic, 40) != 0 {
+            f.created = basic[0]
+            f.accessed = basic[1]
+            f.written = basic[2]
+            attrs = (basic[4] & 0xFFFF_FFFF).to_u32()
+        }
+        // FILE_STANDARD_INFO: its room on the disk, and its size.
+        let facts: Vec<u64> = [0, 0, 0]
+        if Win.get_file_info(file, 1, mut facts, 24) != 0 {
+            disk = facts[0]
+            size = facts[1]
+        }
+        let _ = Win.close_handle(file)
+    } else {
+        // Its folder still knows a file that can't be opened.
+        let data = FindData {}
+        let found = Win.find_first_file(wide_path(path), 1, mut data, 0, 0, 0)
+        if found == std.u64.MAX {
+            f.missed = true
+            return
+        }
+        let _ = Win.find_close(found)
+        f.created = (data.created_hi.to_u64() << 32) | data.created_lo.to_u64()
+        f.accessed = (data.accessed_hi.to_u64() << 32) | data.accessed_lo.to_u64()
+        f.written = (data.written_hi.to_u64() << 32) | data.written_lo.to_u64()
+        attrs = data.attrs
+        size = (data.size_hi.to_u64() << 32) | data.size_lo.to_u64()
+        disk = size
+    }
+    f.all = f.all & attrs
+    f.any = f.any | attrs
+    if (attrs & ATTR_DIR) == 0 {
+        f.files += 1
+        f.size += size
+        f.disk += disk
+        return
+    }
+    if kind == .Several { f.folders += 1 }
+    // FILE_ATTRIBUTE_REPARSE_POINT: OneDrive's folders are among these, so only real links are left out.
+    if (attrs & 0x400) != 0 {
+        let data = FindData {}
+        let found = Win.find_first_file(wide_path(path), 1, mut data, 0, 0, 0)
+        if found != std.u64.MAX { let _ = Win.find_close(found) }
+        if is_link(data.attrs, data.reserved0) { return }
+    }
+    below.push(path.clone())
+}
+
+/// Counts what's right in a folder, and adds the folders in it to `below`. `false` when it can't be
+/// opened. Windows hands over each file's room on the disk along with its name, so none is opened.
+fn Facts.count_folder(mut f: Facts, dir: str, mut below: Vec<str>, mut buf: Vec<u64>) -> bool needs { Win } {
+    // FILE_LIST_DIRECTORY
+    let h = Win.create_file(wide_path(dir), 1, 7, 0, 3, 0x0200_0000, 0)
+    if h == std.u64.MAX { return false }
+    let most = (buf.len() * 8).to_u32()
+    // FileFullDirectoryInfo
+    while Win.get_file_info(h, 14, mut buf, most) != 0 {
+        let at: u64 = 0
+        loop {
+            // FILE_FULL_DIR_INFO: how far on the next one is, a number, four times, the size, the room it
+            // takes, its attributes, how long its name is, what kind of link it is, and the name.
+            let next = bits_at(buf, at, 4)
+            let attrs = bits_at(buf, at + 56, 4).to_u32()
+            if (attrs & ATTR_DIR) == 0 {
+                f.files += 1
+                f.size += bits_at(buf, at + 40, 8)
+                f.disk += bits_at(buf, at + 48, 8)
+            } else {
+                let name: Vec<u16> = []
+                for i in 0..bits_at(buf, at + 60, 4) / 2 { name.push(bits_at(buf, at + 68 + i * 2, 2).to_u16()) }
+                let dots = name.len() <= 2 && name[0] == '.' && name[name.len() - 1] == '.'
+                if !dots {
+                    f.folders += 1
+                    if !is_link(attrs, bits_at(buf, at + 64, 4).to_u32()) { below.push(join_path(dir, std.utf16.utf16_to_utf8_lossy(name))) }
+                }
+            }
+            if next == 0 { break }
+            at += next
+        }
+    }
+    let _ = Win.close_handle(h)
+    true
+}
+
+/// `n` bytes from a buffer of eight byte numbers. They never cross from one number to the next.
+fn bits_at(buf: Vec<u64>, at: u64, n: u64) -> u64 {
+    let whole = buf[at / 8] >> ((at % 8) * 8).to_u32()
+    if n == 8 { whole } else { whole & ((1u64 << (n * 8).to_u32()) - 1) }
+}
+
+/// Who owns it, and what this user may do with it.
+fn Facts.look_at_rights(mut f: Facts, path: str) needs { Win, std.Unsafe } {
+    let owner: u64 = 0
+    let rights: u64 = 0
+    // SE_FILE_OBJECT, and the owner, the group and the list of who may do what
+    if Win.get_security(wide_path(path), 1, 7, mut owner, 0, 0, 0, mut rights) != 0 { return }
+    let name: Vec<u16> = Vec.filled(260, 0)
+    let domain: Vec<u16> = Vec.filled(260, 0)
+    let n: u32 = 260
+    let d: u32 = 260
+    let kind: i32 = 0
+    if owner != 0 && Win.lookup_account(0, owner, mut name, mut n, mut domain, mut d, mut kind) != 0 { f.owner = from_wide(name) }
+    let token: u64 = 0
+    let asking: u64 = 0
+    // TOKEN_DUPLICATE and TOKEN_QUERY. Windows only checks a copy made for asking.
+    if Win.open_process_token(std.u64.MAX, 0xA, mut token) != 0 {
+        if Win.duplicate_token(token, 1, mut asking) != 0 {
+            let privileges: Vec<u64> = Vec.filled(64, 0)
+            let room: u32 = 512
+            let granted: u32 = 0
+            let ok: i32 = 0
+            // MAXIMUM_ALLOWED
+            if Win.access_check(rights, asking, 0x0200_0000, AccessMap {}, mut privileges, mut room, mut granted, mut ok) != 0 {
+                f.access = access_text(if ok != 0 { granted } else { 0 })
+            }
+            let _ = Win.close_handle(asking)
+        }
+        let _ = Win.close_handle(token)
+    }
+    let _ = Win.local_free(rights)
+}
+
+/// What these rights come down to.
+pub fn access_text(rights: u32) -> str {
+    if (rights & 0x1F_01FF) == 0x1F_01FF { return "Full control" }
+    if (rights & 0x2) != 0 { return "Open and change" }
+    if (rights & 0x1) != 0 { return "Open, but not change" }
+    "None"
+}
+
+/// The program that opens files like this one, or nothing.
+fn program_for(path: str) -> str needs { Win } {
+    let ext = extension_of(leaf_name(path))
+    if ext.is_empty() { return "" }
+    let buf: Vec<u16> = Vec.filled(260, 0)
+    let n: u32 = 260
+    // ASSOCF_VERIFY and ASSOCSTR_FRIENDLYAPPNAME
+    if Win.assoc_query(0x40, 4, wide(".$ext"), 0, mut buf, mut n) != 0 { return "" }
+    from_wide(buf)
+}
+
+fn Facts.look_at_drive(mut f: Facts, path: str) needs { Win } {
+    let root = if path.ends_with("\\") { path.clone() } else { "$path\\" }
+    let system: Vec<u16> = Vec.filled(64, 0)
+    if Win.get_volume_system(wide(root), 0, 0, 0, 0, 0, mut system, 64) != 0 { f.system = from_wide(system) }
+    let avail: u64 = 0
+    let _ = Win.get_disk_free_space(wide(root), mut avail, mut f.total, mut f.free)
+}
+
+/// Gives a file an attribute, or takes it away. Answers the file's attributes now, or `.None` when
+/// Windows refused.
+fn set_attribute(path: str, attr: u32, on: bool) -> Option<u32> needs { Win } {
+    let was = path_attributes(path) ?? return .None
+    let next = if on { was | attr } else { was & ~attr }
+    let ask = next & MAY_SET
+    // FILE_ATTRIBUTE_NORMAL means none.
+    if Win.set_file_attributes(wide_path(path), if ask == 0 { 0x80 } else { ask }) == 0 { return .None }
+    .Some(next)
+}

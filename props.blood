@@ -1,0 +1,658 @@
+/// The Properties window. It belongs to the window it was opened from and borrows its fonts and colors,
+/// so it goes when that one closes and changes along with it. Files can still be browsed meanwhile.
+/// Permissions, previous versions and what other programs add are left to Windows' own.
+namespace bloodyfiles
+
+pub const PROPS_CLASS: str = "bloodyfiles.properties"
+/// The main window has new fonts or colors.
+pub const WM_DRESS: u32 = 0x800E
+
+const PROPS_WIDTH: i32 = 432
+/// Where the first card starts, below the picture and the name.
+const PROPS_TOP: i32 = 124
+const PROPS_PICTURE: u64 = 1
+
+/// One line of the window, or something to press.
+@derive(Copy, Eq)
+pub enum Part {
+    None
+    Place
+    /// The button beside the place, which copies the path.
+    Copy
+    Contains
+    Size
+    Disk
+    Program
+    Created
+    Written
+    Accessed
+    Deleted
+    Owner
+    Access
+    System
+    Total
+    Used
+    Free
+    /// How full a drive is.
+    Bar
+    /// A thin line between groups.
+    Rule
+    ReadOnly
+    Hidden
+    More
+    Restore
+}
+
+pub struct Props {
+    main: u64
+    kind: Subject = .File
+    /// Whether it's from the Recycle Bin. `paths` say where the files are, and `first` where they were.
+    bin: bool = false
+    paths: Vec<str> = []
+    first: Vec<str> = []
+    title: str = ""
+    type_name: str = ""
+    deleted: u64 = 0
+    facts: Facts = Facts {}
+    picture: u64 = 0
+    picture_size: Point = Point {}
+    /// Where everything is. The place can take several lines.
+    spots: Vec<(Rect, Part)> = []
+    /// The place, broken into lines that fit.
+    place_lines: str = ""
+    card: Rect = Rect {}
+    hot: Part = .None
+    /// What the keyboard is on, once it's been used.
+    focus: Part = .None
+    copied: bool = false
+}
+
+// ---------------------------------------------------------------------------------------------
+// What it says
+// ---------------------------------------------------------------------------------------------
+
+pub fn Props.parts(p: Props) -> Vec<Part> {
+    if p.kind == .Drive { return [.System, .Total, .Used, .Free, .Bar, .More] }
+    let out: Vec<Part> = [.Place]
+    if p.kind != .File { out.push(.Contains) }
+    out.push(.Size)
+    if p.bin {
+        if p.kind != .Several { for x in [Part.Rule, .Deleted, .Created, .Written] { out.push(x) } }
+        out.push(.Restore)
+        return out
+    }
+    out.push(.Disk)
+    if p.kind == .File && has_program(p.paths[0]) { out.push(.Program) }
+    if p.kind != .Several {
+        for x in [Part.Rule, .Created, .Written] { out.push(x) }
+        // A folder counts as accessed each time it's looked into, so that says nothing.
+        if p.kind == .File { out.push(.Accessed) }
+        for x in [Part.Rule, .Owner, .Access] { out.push(x) }
+    }
+    // For a folder, read-only means something else to Windows, and doesn't protect it.
+    if p.kind == .File { out.push(.ReadOnly) }
+    out.push(.Hidden)
+    if same_parent(p.paths) { out.push(.More) }
+    out
+}
+
+/// Programs and shortcuts open by themselves.
+fn has_program(path: str) -> bool {
+    let own: Vec<str> = ["exe", "com", "bat", "cmd", "msi", "scr", "lnk", "url", "dll", "sys"]
+    !own.contains(extension_of(leaf_name(path)))
+}
+
+fn part_label(p: Part, bin: bool) -> str {
+    match p {
+        .Place => if bin { "It was in" } else { "Location" }
+        .Contains => "Contains"
+        .Size => "Size"
+        .Disk => "Size on disk"
+        .Program => "Opens with"
+        .Created => "Created"
+        .Written => "Modified"
+        .Accessed => "Accessed"
+        .Deleted => "Deleted"
+        .Owner => "Owner"
+        .Access => "You can"
+        .System => "File system"
+        .Total => "Capacity"
+        .Used => "Used"
+        .Free => "Free"
+        .ReadOnly => "Read-only"
+        .Hidden => "Hidden"
+        .More => "Permissions and more…"
+        .Restore => "Restore"
+        _ => ""
+    }
+}
+
+/// The folder they're in, or were.
+pub fn Props.place(p: Props) -> str {
+    let from: view Vec<str> = if p.bin { p.first } else { p.paths }
+    if !same_parent(from) { return "Different folders" }
+    parent_path(from[0]) ?? from[0].clone()
+}
+
+fn Props.value(p: Props, part: Part, ui: Ui) -> str needs { Win } {
+    let f: view Facts = p.facts
+    let units = ui.prefs.get(P_UNITS)
+    let iso = ui.prefs.get(P_DATES) == 2
+    if part == .Place { return p.place() }
+    if part == .Deleted { return format_time(p.deleted, iso) }
+    if !f.looked { return "" }
+    // While it's still counting, or when something wouldn't open.
+    let more = if !f.done { "…" } else if f.missed { ", and what can't be opened" } else { "" }
+    match part {
+        .Contains => "${contents_text(f.files, f.folders)}$more"
+        .Size => "${long_size(f.size, units)}${if f.done { "" } else { "…" }}"
+        .Disk => "${long_size(f.disk, units)}${if f.done { "" } else { "…" }}"
+        .Program => if f.program.is_empty() { "Nothing yet" } else { f.program.clone() }
+        .Created => format_time(f.created, iso)
+        .Written => format_time(f.written, iso)
+        .Accessed => format_time(f.accessed, iso)
+        .Owner => if f.owner.is_empty() { "Unknown" } else { f.owner.clone() }
+        .Access => if f.access.is_empty() { "Unknown" } else { f.access.clone() }
+        .System => if f.system.is_empty() { "Unknown" } else { f.system.clone() }
+        .Total => long_size(f.total, units)
+        .Used => long_size(f.total - f.free, units)
+        .Free => long_size(f.free, units)
+        _ => ""
+    }
+}
+
+/// `3 files, 1 folder`
+pub fn contents_text(files: u64, folders: u64) -> str {
+    if files == 0 && folders == 0 { return "Nothing" }
+    if folders == 0 { return plural(files, "file", "files") }
+    if files == 0 { return plural(folders, "folder", "folders") }
+    "${plural(files, "file", "files")}, ${plural(folders, "folder", "folders")}"
+}
+
+/// `1.4 MB (1,468,007 bytes)`
+pub fn long_size(bytes: u64, units: i32) -> str {
+    let exact = plural(bytes, "byte", "bytes")
+    if units == 2 || bytes < (if units == 1 { 1000 } else { 1024 }) { exact } else { "${format_size(bytes, units)} ($exact)" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where things are
+// ---------------------------------------------------------------------------------------------
+
+fn is_switch(p: Part) -> bool { p == .ReadOnly || p == .Hidden }
+fn is_button(p: Part) -> bool { p == .More || p == .Restore }
+
+/// Finds a place for everything, and answers how tall the window has to be.
+fn Props.arrange(mut p: Props, ui: Ui, dc: u64) -> i32 needs { Win } {
+    let left = ui.px(12)
+    let right = ui.px(PROPS_WIDTH) - left
+    p.spots.clear()
+    let y = ui.px(PROPS_TOP)
+    p.card = Rect { left, top: y, right, bottom: y }
+    y += ui.px(8)
+    for part in p.parts() {
+        let first_loose = p.card.bottom == p.card.top && (is_switch(part) || is_button(part))
+        if first_loose {
+            y += ui.px(8)
+            p.card.bottom = y
+            y += ui.px(8)
+        }
+        if is_button(part) {
+            y += ui.px(4)
+            let w = text_width(dc, ui.font, part_label(part, false)) + ui.px(32)
+            p.spots.push((Rect { left: right - w, top: y, right, bottom: y + ui.px(32) }, part))
+            y += ui.px(36)
+            continue
+        }
+        let h = match part {
+            .Rule => ui.px(13)
+            .Bar => ui.px(22)
+            .ReadOnly | .Hidden => ui.px(44)
+            _ => ui.px(26)
+        }
+        if part == .Place {
+            let box = Rect { right: words_right(ui, right, part) - left - ui.px(LABEL_ROOM) }
+            p.place_lines = path_lines(dc, ui.font, p.place(), box.right)
+            // DT_CALCRECT goes with what `words_plain` uses.
+            let _ = Win.select_object(dc, ui.font)
+            let _ = Win.draw_text(dc, wide(p.place_lines), -1, mut box, 0x2C50)
+            h = larger(h, box.bottom + ui.px(8))
+        }
+        let r = Rect { left, top: y, right, bottom: y + h }
+        p.spots.push((r, part))
+        if part == .Place { p.spots.push((Rect { left: right - ui.px(38), top: y - ui.px(1), right: right - ui.px(10), bottom: y + ui.px(27) }, .Copy)) }
+        y += h + (if is_switch(part) { ui.px(4) } else { 0 })
+    }
+    y + ui.px(8)
+}
+
+/// Breaks a path after a `\\` wherever it gets wider than `most`. A folder's name that's too long by
+/// itself is left for drawing to break.
+fn path_lines(dc: u64, font: u64, path: str, most: i32) -> str needs { Win } {
+    let out = ""
+    let line = ""
+    let from: u64 = 0
+    while from < path.len() {
+        let cut = path.find_from("\\", from) ?? path.len()
+        let end = if cut < path.len() { cut + 1 } else { cut }
+        let part = sub(path, from, end)
+        if !line.is_empty() && text_width(dc, font, "$line$part") > most {
+            out.push(line)
+            out.push("\n")
+            line = ""
+        }
+        line.push(part)
+        from = end
+    }
+    out.push(line)
+    out
+}
+
+/// How far in from the card's edge the values start.
+const LABEL_ROOM: i32 = 122
+
+fn words_right(ui: Ui, right: i32, part: Part) -> i32 { right - ui.px(if part == .Place { 46 } else { 14 }) }
+
+fn Props.hit(p: Props, x: i32, y: i32) -> Part {
+    for s in p.spots { if (s.1 == .Copy || is_switch(s.1) || is_button(s.1)) && s.0.contains(x, y) { return s.1 } }
+    .None
+}
+
+/// The next thing to press after `from`, or before it.
+pub fn Props.after(p: Props, from: Part, back: bool) -> Part {
+    let stops: Vec<Part> = []
+    for s in p.spots { if s.1 == .Copy || is_switch(s.1) || is_button(s.1) { stops.push(s.1) } }
+    let n = stops.len()
+    if n == 0 { return .None }
+    for i in 0..n { if stops[i] == from { return stops[(i + (if back { n - 1 } else { 1 })) % n] } }
+    stops[if back { n - 1 } else { 0 }]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+fn Props.paint(p: Props, v: Canvas, ui: Ui, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let w = ui.px(PROPS_WIDTH)
+    v.text(ui.small, "Properties", Rect { left: ui.px(18), right: w - ui.px(60), bottom: ui.px(40) }, s.dim, 0)
+    let box = Rect { left: ui.px(20), top: ui.px(50), right: ui.px(76), bottom: ui.px(106) }
+    if p.picture != 0 {
+        let to = box.middle(p.picture_size.x, p.picture_size.y)
+        v.picture(p.picture, p.picture_size.x, p.picture_size.y, to)
+    } else if p.kind == .Several {
+        v.glyph(ui.huge_glyphs, 0xE8B3, box, s.dim)
+    }
+    let words = Rect { left: ui.px(90), top: ui.px(48), right: w - ui.px(20), bottom: ui.px(80) }
+    if text_width(v.dc, ui.title, p.title) <= words.width() {
+        v.text(ui.title, p.title, words, s.text, 0)
+        v.text(ui.small, p.type_name, Rect { top: ui.px(82), bottom: ui.px(102), ..words }, s.dim, 0)
+    } else {
+        // Long names get two lines, in smaller letters.
+        v.lines(ui.bold, p.title, Rect { top: ui.px(46), bottom: ui.px(86), ..words }, s.text, 0)
+        v.text(ui.small, p.type_name, Rect { top: ui.px(86), bottom: ui.px(106), ..words }, s.dim, 0)
+    }
+    if p.card.height() > 0 { v.shape(p.card, ui.round(9), s.card, s.card_edge) }
+    for spot in p.spots {
+        let r = spot.0
+        if !overlaps(r, v.area) { continue }
+        let hot = p.hot == spot.1
+        match spot.1 {
+            .Rule => v.fill(Rect { left: r.left + ui.px(16), top: r.top + ui.px(6), right: r.right - ui.px(16), bottom: r.top + ui.px(6) + 1 }, s.line)
+            .Bar => {
+                let bar = Rect { left: r.left + ui.px(16), top: r.top + ui.px(8), right: r.right - ui.px(16), bottom: r.top + ui.px(14) }
+                let used = if p.facts.total == 0 { 0 } else { ((p.facts.total - p.facts.free) / (p.facts.total / 1000 + 1)).to_i32() }
+                v.meter(ui, bar, used, s)
+            }
+            .Copy => {
+                if hot || p.focus == .Copy { v.shape(r, ui.round(6), if hot { s.hover } else { 0 }, if p.focus == .Copy { s.accent } else { 0 }) }
+                v.glyph(ui.tiny_glyphs, if p.copied { 0xE73E } else { 0xE8C8 }, r, if p.copied { s.accent } else { s.dim })
+            }
+            .ReadOnly | .Hidden => {
+                v.shape(r, ui.round(7), s.card, if p.focus == spot.1 { s.accent } else { s.card_edge })
+                if hot { v.shape(r, ui.round(7), s.hover, 0) }
+                v.text(ui.font, part_label(spot.1, false), Rect { left: r.left + ui.px(16), ..r }, s.text, 0)
+                let on = p.has(spot.1)
+                let some = !on && (p.facts.any & attribute_of(spot.1)) != 0
+                let at = r.right - ui.px(16)
+                let switch = Rect { left: at - ui.px(40), right: at, ..r.middle(ui.px(40), ui.px(20)) }
+                if p.facts.looked {
+                    v.text(ui.small, if on { "On" } else if some { "Some" } else { "Off" }, Rect { left: switch.left - ui.px(60), right: switch.left - ui.px(9), ..r }, s.dim, DT_RIGHT)
+                    v.switch(ui, switch, on, s)
+                }
+            }
+            .More | .Restore => v.button(ui, r, part_label(spot.1, false), hot, if p.focus == spot.1 { s.accent } else { s.field_edge }, s)
+            _ => {
+                let line = Rect { bottom: r.top + ui.px(26), ..r }
+                v.text(ui.small, part_label(spot.1, p.bin), Rect { left: r.left + ui.px(16), right: r.left + ui.px(LABEL_ROOM), ..line }, s.dim, 0)
+                let to = Rect { left: r.left + ui.px(LABEL_ROOM), right: words_right(ui, r.right, spot.1), ..line }
+                let value = p.value(spot.1, ui)
+                if spot.1 == .Place && r.height() > line.height() {
+                    v.words_plain(ui.font, p.place_lines, Rect { top: r.top + ui.px(4), bottom: r.bottom, ..to }, s.text, true)
+                } else {
+                    v.text(ui.font, value, to, s.text, 0)
+                }
+            }
+        }
+    }
+}
+
+fn attribute_of(p: Part) -> u32 { if p == .ReadOnly { ATTR_READ_ONLY } else { ATTR_HIDDEN } }
+fn Props.has(p: Props, part: Part) -> bool { p.facts.looked && (p.facts.all & attribute_of(part)) != 0 }
+
+// ---------------------------------------------------------------------------------------------
+// Opening it
+// ---------------------------------------------------------------------------------------------
+
+/// Shows the properties of what's selected, or of the folder when nothing is.
+fn show_properties(h: u64) needs { Win, Gfx, Threads, std.Unsafe, std.sys.Fs } {
+    let rows = selected_rows(h)
+    let p = Props { main: h }
+    let here = near_folder(current_path(h))
+    if take(h) is .Some(found) {
+        let a = move found
+        p.bin = a.ui.bin
+        for e in a.entries_on(rows) {
+            let entry = a.listing.entries[e]
+            let name = a.listing.name(e)
+            let kind = a.kind_text(name, entry.is_dir())
+            if p.paths.len() == 0 {
+                p.kind = if entry.is_dir() { .Folder } else { .File }
+                p.title = move name
+                p.type_name = move kind
+                p.deleted = entry.mtime
+            } else if p.type_name != kind {
+                p.type_name = "Different types"
+            }
+            p.paths.push(a.listing.full(e))
+            if p.bin { p.first.push(a.listing.first_path(e)) }
+        }
+        put(h, move a)
+    }
+    if p.paths.len() == 0 {
+        if !here.is_empty() { show_properties_of(h, here) }
+        return
+    }
+    if p.paths.len() > 1 {
+        p.kind = .Several
+        p.title = plural(p.paths.len(), "item", "items")
+    }
+    open_props(h, move p)
+}
+
+/// Shows the properties of one folder or drive.
+fn show_properties_of(h: u64, path: str) needs { Win, Gfx, Threads, std.Unsafe, std.sys.Fs } {
+    let p = Props { main: h, paths: [path.clone()], kind: .Folder, title: leaf_name(path), type_name: "" }
+    if parent_path(path).is_none() {
+        p.kind = .Drive
+        p.type_name = "Network folder"
+        if path.byte(1) == ':' {
+            let place = drive_place((path.byte(0) | 32).to_u32() - 97, ui_of(h).prefs)
+            p.title = place.label.clone()
+            p.type_name = drive_kind(Win.get_drive_type(wide(path)))
+        }
+    } else if take(h) is .Some(found) {
+        let a = move found
+        p.type_name = a.kind_text(p.title, true)
+        put(h, move a)
+    }
+    open_props(h, move p)
+}
+
+/// What Windows calls this kind of file, with its extension.
+fn App.kind_text(mut a: App, name: str, dir: bool) -> str needs { Win } {
+    let key = kind_key(name, dir)
+    learn_kind(mut a, key)
+    let label = match a.kinds.get_view(key) {
+        .Some(k) => k.label.clone()
+        .None => ""
+    }
+    let ext = extension_of(name)
+    if dir || ext.is_empty() { label } else { "$label (.$ext)" }
+}
+
+fn open_props(h: u64, move p: Props) needs { Win, Gfx, Threads, std.Unsafe, std.sys.Fs } {
+    // WS_POPUP, WS_CAPTION and WS_SYSMENU: a frame that can't be resized, with a Close button.
+    let w = Win.create_window(0, wide(PROPS_CLASS), wide("${p.title} - Properties"), 0x80C8_0000, 0, 0, 10, 10, h, 0, Win.get_module_handle(0), 0)
+    if w == 0 { return }
+    let job = std.hot.box_new_shared<FactsJob>(FactsJob { hwnd: w, paths: p.paths.clone(), kind: p.kind })
+    let sample = if p.kind == .Several { "" } else { p.paths[0].clone() }
+    let _ = Win.set_window_long(w, GWLP_USERDATA, std.hot.box_new<Props>(move p).to_i64())
+    dress_props(w)
+    place_props(w, h)
+    let _ = Win.show_window(w, 5)
+    start_thread(Threads.facts_thread(), job)
+    // The picture is made in a helper, like the preview's.
+    if !sample.is_empty() { start_job(w, Job { verb: "thumb", arg: "$PROPS_PICTURE|${ui_of(h).px(48)}|$w", paths: [move sample] }) }
+}
+
+/// Takes on the main window's look, and the size that everything needs.
+fn dress_props(w: u64) needs { Win, Gfx } {
+    let main = std.hot.try_with_box<Props, u64>(state_of(w), { p => p.main }) ?? 0
+    let ui = ui_of(main)
+    if ui.font == 0 { return }
+    let _ = dress_frame(w, ui.prefs, ui.dark)
+    dress_edge(w, ui)
+    let dc = Win.get_dc(w)
+    let tall = std.hot.try_with_box_mut<Props, i32>(state_of(w), { p => p.arrange(ui, dc) }) ?? 0
+    let _ = Win.release_dc(w, dc)
+    // SWP_NOMOVE, NOZORDER, NOACTIVATE and FRAMECHANGED
+    let _ = Win.set_window_pos(w, 0, 0, 0, ui.px(PROPS_WIDTH), tall, 0x36)
+    redraw(w)
+}
+
+/// Puts it in the middle of the main window, but whole on the screen.
+fn place_props(w: u64, main: u64) needs { Win } {
+    let over = Rect {}
+    let own = Rect {}
+    let _ = Win.get_window_rect(main, mut over)
+    let _ = Win.get_window_rect(w, mut own)
+    let to = over.middle(own.width(), own.height())
+    let screen = MonitorInfo {}
+    if Win.get_monitor_info(Win.monitor_from_window(main, 2), mut screen) != 0 {
+        let room = screen.work
+        let x = larger(smaller(to.left, room.right - own.width()), room.left)
+        let y = larger(smaller(to.top, room.bottom - own.height()), room.top)
+        to = Rect { left: x, top: y, ..to }
+    }
+    let _ = Win.set_window_pos(w, 0, to.left, to.top, 0, 0, 0x15)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------------------------
+
+@c_fn("bf_props_proc")
+pub fn props_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Win, Gfx, Threads, std.sys.Host } { on_props_message(h, m, w, l) }
+}
+
+fn on_props_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Threads, std.Unsafe, std.sys.Fs } {
+    match m {
+        // WM_NCCALCSIZE: all of it is ours to draw, title and edges too.
+        0x0083 if w != 0 => {}
+        // WM_NCHITTEST: Windows knows where its Close button is. The space around it moves the window.
+        0x0084 => {
+            let answer: i64 = 0
+            if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
+            let at = Point { x: low(l), y: high(l) }
+            let _ = Win.screen_to_client(h, mut at)
+            return if press_at(h, at.x, at.y) == .None && at.y < ui_of(main_of(h)).px(PROPS_TOP) { 2 } else { 1 }
+        }
+        0x02A2 => {
+            let answer: i64 = 0
+            if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
+            return Win.def_window_proc(h, m, w, l)
+        }
+        0x000F => paint_props(h)
+        0x0014 => return 1
+        0x0200 => {
+            set_hot_part(h, press_at(h, low(l), high(l)))
+            let _ = Win.track_leave(TrackMouse { cb: 24, flags: 2, hwnd: h, hover: 0 })
+        }
+        0x02A3 => set_hot_part(h, .None)
+        // The first of these comes twice in a double-click, as two separate clicks.
+        0x0201 | 0x0203 => press_part(h, press_at(h, low(l), high(l)))
+        0x0100 => props_key(h, w)
+        // WM_COPYDATA: the picture.
+        0x004A => {
+            let .Some((bitmap, size)) = picture_in(l, PROPS_PICTURE) else { return 0 }
+            let old = std.hot.try_with_box_mut<Props, u64>(state_of(h), { p =>
+                let was = p.picture
+                p.picture = bitmap
+                p.picture_size = size
+                was
+            }) ?? bitmap
+            if old != 0 { let _ = Win.delete_object(old) }
+            redraw(h)
+            return 1
+        }
+        WM_FACTS => {
+            let .Some(facts) = std.hot.try_box_into_inner<Facts>(w) else { return 0 }
+            let _ = std.hot.try_with_box_mut<Props, bool>(state_of(h), { p =>
+                p.facts = facts.clone()
+                true
+            })
+            redraw(h)
+            return 1
+        }
+        WM_DRESS => dress_props(h)
+        0x0113 => {
+            let _ = Win.kill_timer(h, w)
+            let _ = std.hot.try_with_box_mut<Props, bool>(state_of(h), { p =>
+                p.copied = false
+                true
+            })
+            redraw(h)
+        }
+        0x0002 => {
+            let state = state_of(h)
+            let _ = Win.set_window_long(h, GWLP_USERDATA, 0)
+            if std.hot.try_box_into_inner<Props>(state) is .Some(p) { if p.picture != 0 { let _ = Win.delete_object(p.picture) } }
+        }
+        _ => return Win.def_window_proc(h, m, w, l)
+    }
+    0
+}
+
+fn main_of(h: u64) -> u64 needs { Win } { std.hot.try_with_box<Props, u64>(state_of(h), { p => p.main }) ?? 0 }
+
+fn press_at(h: u64, x: i32, y: i32) -> Part needs { Win } { std.hot.try_with_box<Props, Part>(state_of(h), { p => p.hit(x, y) }) ?? .None }
+
+fn paint_props(h: u64) needs { Win, Gfx, std.Unsafe } {
+    let ps = PaintStruct {}
+    let dc = Win.begin_paint(h, mut ps)
+    let ui = ui_of(main_of(h))
+    if ui.font != 0 {
+        let s = skin_of(ui)
+        let all = client(h)
+        let close = Rect {}
+        let _ = Gfx.dwm_get_rect(h, 5, mut close, 16)
+        // Strips keep each canvas small.
+        let y: i32 = 0
+        while y < all.bottom {
+            let area = Rect { top: y, bottom: smaller(y + ui.px(180), all.bottom), ..all }.within(ps.rect)
+            y += ui.px(180)
+            if area.is_empty() { continue }
+            let v = Canvas.open(dc, area, ui.theme)
+            if s.base != 0 {
+                v.clear(area, s.base)
+                if ui.glass { v.clear_around(close, ui.px(64), s.base) }
+            }
+            // Windows' own button shows through here.
+            if !close.is_empty() { v.clear(close, 0) }
+            let _ = std.hot.try_with_box<Props, bool>(state_of(h), { p =>
+                p.paint(v, ui, s)
+                true
+            })
+            v.close()
+        }
+    }
+    let _ = Win.end_paint(h, ps)
+}
+
+fn set_hot_part(h: u64, part: Part) needs { Win } {
+    let changed = std.hot.try_with_box_mut<Props, bool>(state_of(h), { p =>
+        let was = p.hot
+        p.hot = part
+        was != part
+    }) ?? false
+    if changed { redraw(h) }
+}
+
+fn props_key(h: u64, k: u64) needs { Win, Threads, std.Unsafe, std.sys.Fs } {
+    match k {
+        0x1B => { let _ = Win.post_message(h, 0x10, 0, 0) }
+        'C' => if key_down(0x11) { press_part(h, .Copy) }
+        0x09 | 0x26 | 0x28 => {
+            let back = k == 0x26 || (k == 0x09 && key_down(0x10))
+            let _ = std.hot.try_with_box_mut<Props, bool>(state_of(h), { p =>
+                p.focus = p.after(p.focus, back)
+                true
+            })
+            redraw(h)
+        }
+        0x0D | 0x20 => {
+            let on = std.hot.try_with_box<Props, Part>(state_of(h), { p => p.focus }) ?? .None
+            // Enter closes it, as in Windows' own, unless it's on a button.
+            if on != .None { press_part(h, on) } else if k == 0x0D { let _ = Win.post_message(h, 0x10, 0, 0) }
+        }
+        _ => {}
+    }
+}
+
+fn press_part(h: u64, part: Part) needs { Win, Threads, std.Unsafe, std.sys.Fs } {
+    let main = main_of(h)
+    match part {
+        .Copy => {
+            let text = std.hot.try_with_box_mut<Props, str>(state_of(h), { p =>
+                p.copied = true
+                std.text.join(if p.bin { p.first } else { p.paths }, "\r\n")
+            }) ?? return
+            copy_text(h, text)
+            let _ = Win.set_timer(h, 1, 1500, 0)
+            redraw(h)
+        }
+        .ReadOnly | .Hidden => flip_attribute(h, part)
+        .More | .Restore => {
+            let paths = std.hot.try_with_box<Props, Vec<str>>(state_of(h), { p => p.paths.clone() }) ?? return
+            start_job(main, Job { verb: if part == .More { "properties" } else { "restore" }, arg: "", paths: move paths })
+            // What Windows' own window changes would make this one out of date.
+            let _ = Win.post_message(h, 0x10, 0, 0)
+        }
+        _ => {}
+    }
+}
+
+/// Turns an attribute on for all the files, or off if they all have it.
+fn flip_attribute(h: u64, part: Part) needs { Win } {
+    let (paths, looked, on) = std.hot.try_with_box<Props, (Vec<str>, bool, bool)>(state_of(h), { p => (p.paths.clone(), p.facts.looked, p.has(part)) }) ?? return
+    if !looked { return }
+    let all: u32 = 0xFFFF_FFFF
+    let any: u32 = 0
+    let refused: u64 = 0
+    let why: u32 = 0
+    for p in paths {
+        if set_attribute(p, attribute_of(part), !on) is .Some(now) {
+            all = all & now
+            any = any | now
+        } else {
+            why = Win.get_last_error()
+            refused += 1
+            let now = path_attributes(p) ?? 0
+            all = all & now
+            any = any | now
+        }
+    }
+    let _ = std.hot.try_with_box_mut<Props, bool>(state_of(h), { p =>
+        p.facts.all = all
+        p.facts.any = any
+        true
+    })
+    redraw(h)
+    // The list draws hidden files differently, or leaves them out.
+    let _ = Win.post_message(main_of(h), WM_JOB_DONE, 0, 0)
+    if refused > 0 {
+        let what = if paths.len() == 1 { "Couldn't change it" } else { "Couldn't change ${format_count(refused)} of them" }
+        warn(h, "$what. ${error_text(why)}")
+    }
+}

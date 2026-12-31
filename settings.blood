@@ -260,6 +260,7 @@ pub fn specs() -> Vec<Spec> {
         switch(8, P_NAME_NEW, "name_new", 0xE8AC, "Name new items right away", "Off: they're called New folder until you rename them.", 1, E_NONE)
         choice(8, P_TERMINAL, "terminal", 0xE756, "Terminal", "What Open in Terminal starts.", ["Windows Terminal", "PowerShell", "Command Prompt"], 0, E_NONE)
 
+        keys("New window", "Ctrl + N")
         keys("New tab", "Ctrl + T")
         keys("Close this tab", "Ctrl + W")
         keys("Reopen the last tab you closed", "Ctrl + Shift + T")

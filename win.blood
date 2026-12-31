@@ -253,6 +253,11 @@ pub struct ProcessInfo { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u
 @derive(Copy)
 pub struct MemoryCounters { cb: u32 = 96, faults: u32 = 0, other: [u64; 9] = [0; 9], private_working_set: u64 = 0, shared: u64 = 0 }
 
+/// `MONITORINFO`: a whole screen, and the part the taskbar leaves free.
+@repr(C)
+@derive(Copy)
+pub struct MonitorInfo { cb: u32 = 40, whole: Rect = Rect {}, work: Rect = Rect {}, flags: u32 = 0 }
+
 /// `TOOLINFOW`: where a tip shows, and what it says.
 @repr(C)
 @derive(Copy)
@@ -279,6 +284,11 @@ pub shareable extern service Win {
     fn get_process_heap() -> u64 = "GetProcessHeap"
     fn heap_alloc(heap: u64, flags: u32, n: u64) -> std.ffi.MutPtr<u16> = "HeapAlloc"
     fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn open_process_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn get_token_information(token: u64, kind: i32, @ptr mut out: [u64], n: u32, mut got: u32) -> i32 = "GetTokenInformation"
+    fn duplicate_token(token: u64, level: i32, mut out: u64) -> i32 = "DuplicateToken"
+    fn sid_to_text(sid: u64, mut out: u64) -> i32 = "ConvertSidToStringSidW"
+    fn local_free(p: u64) -> u64 = "LocalFree"
     fn create_file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
     fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
     fn device_control(h: u64, code: u32, @ptr input: [u32], in_bytes: u32, @ptr mut out: [u32], out_bytes: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
@@ -299,10 +309,17 @@ pub shareable extern service Win {
     fn wait_one(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
     fn get_file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
     fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn set_file_attributes(@ptr path: [u16], attrs: u32) -> i32 = "SetFileAttributesW"
+    fn get_file_info(h: u64, kind: i32, @ptr mut out: [u64], n: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn get_security(@ptr path: [u16], kind: i32, what: u32, mut owner: u64, group: u64, list: u64, audit: u64, mut all: u64) -> u32 = "GetNamedSecurityInfoW"
+    fn access_check(all: u64, token: u64, wanted: u32, map: AccessMap, @ptr mut privileges: [u64], mut n: u32, mut granted: u32, mut ok: i32) -> i32 = "AccessCheck"
+    fn lookup_account(system: u64, sid: u64, @ptr mut name: [u16], mut n: u32, @ptr mut domain: [u16], mut d: u32, mut kind: i32) -> i32 = "LookupAccountSidW"
+    fn assoc_query(flags: u32, what: i32, @ptr name: [u16], extra: u64, @ptr mut out: [u16], mut n: u32) -> i32 = "AssocQueryStringW"
     fn create_directory(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW"
     fn get_logical_drives() -> u32 = "GetLogicalDrives"
     fn get_drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
     fn get_volume_information(@ptr root: [u16], @ptr mut name: [u16], n: u32, serial: u64, max: u64, flags: u64, fs: u64, fs_n: u32) -> i32 = "GetVolumeInformationW"
+    fn get_volume_system(@ptr root: [u16], name: u64, n: u32, serial: u64, max: u64, flags: u64, @ptr mut system: [u16], m: u32) -> i32 = "GetVolumeInformationW"
     fn get_disk_free_space(@ptr root: [u16], mut avail: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
     fn file_time_to_system_time(ft: u64, mut st: SystemTime) -> i32 = "FileTimeToSystemTime"
     fn file_time_ref_to_system_time(mut ft: u64, mut st: SystemTime) -> i32 = "FileTimeToSystemTime"
@@ -375,6 +392,8 @@ pub shareable extern service Win {
     fn screen_to_client(h: u64, mut p: Point) -> i32 = "ScreenToClient"
     fn client_to_screen(h: u64, mut p: Point) -> i32 = "ClientToScreen"
     fn track_leave(t: TrackMouse) -> i32 = "TrackMouseEvent"
+    fn monitor_from_window(h: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn get_monitor_info(m: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW"
     fn get_dpi_for_window(h: u64) -> u32 = "GetDpiForWindow"
     fn message_box(h: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
     fn create_popup_menu() -> u64 = "CreatePopupMenu"
@@ -428,6 +447,7 @@ pub shareable extern service Win {
 
     // Shell and theme
     fn sh_get_file_info(@ptr path: [u16], attrs: u32, mut info: ShFileInfoW, cb: u32, flags: u32) -> u64 = "SHGetFileInfoW"
+    fn query_bin(root: u64, mut facts: BinFacts) -> i32 = "SHQueryRecycleBinW"
     fn sh_get_known_folder(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath"
     fn co_task_mem_alloc(n: u64) -> u64 = "CoTaskMemAlloc"
     fn co_task_mem_free(p: u64) = "CoTaskMemFree"
