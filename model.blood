@@ -1,0 +1,569 @@
+/// Pure logic: a compact folder listing, sorting, filtering, paths and formatting. No Win32 here,
+/// so everything in this file runs under `blood test`.
+namespace bloodyfiles
+
+pub const ATTR_HIDDEN: u32 = 0x2
+pub const ATTR_SYSTEM: u32 = 0x4
+pub const ATTR_DIR: u32 = 0x10
+
+/// One file. Its name lives in `Listing.names`, so 100,000 files need two buffers, not 100,000.
+@derive(Copy)
+pub struct Entry {
+    name_off: u32
+    name_len: u32
+    attrs: u32
+    size: u64
+    /// FILETIME ticks, UTC.
+    mtime: u64
+}
+
+pub struct Listing {
+    path: str
+    names: Vec<u16>
+    entries: Vec<Entry>
+    /// Indexes into `entries`, sorted and filtered: what the list shows.
+    order: Vec<u32>
+    /// Headings over runs of `order`, when it's sorted by date and grouped. Each takes up a row.
+    groups: Vec<Group>
+    /// The Win32 error that stopped the read, or 0.
+    error: u32
+}
+
+/// A heading, and the `count` files under it, starting at `first` in `order`. Closed ones hide them.
+@derive(Copy)
+pub struct Group { label: u64, first: u64, count: u64, open: bool }
+
+@derive(Copy, Eq)
+pub enum SortKey { Name, Date, Type, Size }
+
+/// Which files show, and in what order.
+@derive(Copy, Eq)
+pub struct Rules {
+    key: SortKey = .Name
+    desc: bool = false
+    hidden: bool = false
+    /// Windows' own protected files, which also need `hidden`.
+    system: bool = false
+    /// Names that start with a dot count as hidden.
+    hide_dots: bool = false
+    /// Folders are sorted among the files.
+    mixed: bool = false
+}
+
+pub fn Listing.empty() -> Listing {
+    Listing { path: "", names: [], entries: [], order: [], groups: [], error: 0 }
+}
+
+/// How many rows the list shows, headings included.
+pub fn Listing.rows(l: Listing) -> u64 {
+    if l.groups.len() == 0 { return l.order.len() }
+    let n: u64 = 0
+    for g in l.groups { n += 1 + (if g.open { g.count } else { 0 }) }
+    n
+}
+
+/// The file on a row, as an index into `entries`. `.None` for a heading.
+pub fn Listing.entry_at(l: Listing, row: u64) -> Option<u64> {
+    if l.groups.len() == 0 {
+        return if row < l.order.len() { .Some(l.order[row].to_u64()) } else { .None }
+    }
+    let top: u64 = 0
+    for g in l.groups {
+        if row <= top { return .None }
+        let shown = if g.open { g.count } else { 0 }
+        if row <= top + shown { return .Some(l.order[g.first + row - top - 1].to_u64()) }
+        top += 1 + shown
+    }
+    .None
+}
+
+/// The heading on a row, as an index into `groups`.
+pub fn Listing.heading_at(l: Listing, row: u64) -> Option<u64> {
+    let top: u64 = 0
+    for i in 0..l.groups.len() {
+        if row == top { return .Some(i) }
+        top += 1 + (if l.groups[i].open { l.groups[i].count } else { 0 })
+    }
+    .None
+}
+
+pub fn Listing.heading_rows(l: Listing) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let top: u64 = 0
+    for g in l.groups {
+        out.push(top)
+        top += 1 + (if g.open { g.count } else { 0 })
+    }
+    out
+}
+
+/// The first row that isn't a heading.
+pub fn Listing.first_file(l: Listing) -> i64 { if l.groups.len() > 0 && l.groups[0].open { 1 } else { 0 } }
+
+/// The row showing `order[i]`, or `.None` when its group is closed.
+pub fn Listing.row_showing(l: Listing, i: u64) -> Option<u64> {
+    if l.groups.len() == 0 { return .Some(i) }
+    let top: u64 = 0
+    for g in l.groups {
+        if i < g.first + g.count { return if g.open { .Some(top + 1 + i - g.first) } else { .None } }
+        top += 1 + (if g.open { g.count } else { 0 })
+    }
+    .None
+}
+
+/// Which group a date belongs to. `bounds` holds when each group starts, newest first.
+pub fn date_group(mtime: u64, bounds: [u64]) -> u64 {
+    for i in 0..bounds.len() {
+        if mtime >= bounds[i] { return i }
+    }
+    bounds.len()
+}
+
+/// When each date group began: today, yesterday, this week, last week, this month, last month and
+/// this year. Takes and answers FILETIMEs in local time. Weeks start on `first`, 0 for Monday.
+pub fn local_bounds(now: u64, first: u64) -> Vec<u64> {
+    let day: u64 = 864_000_000_000
+    let today = now / day
+    let (year_day, month_day, month) = calendar(today)
+    let this_month = today - (month_day - 1)
+    let (_, last_day, _) = calendar(this_month - 1)
+    let week = today - (today + 7 - first) % 7
+    let days: Vec<u64> = [today, today - 1, week, week - 7, this_month, this_month - last_day, today - year_day]
+    let out: Vec<u64> = []
+    for d in days { out.push(d * day) }
+    out
+}
+
+/// For a day counted from 1601-01-01, a Monday: its place in the year from 0, in the month from 1,
+/// and the month from 1.
+pub fn calendar(day: u64) -> (u64, u64, u64) {
+    let left = day % 146_097
+    let year: u64 = 1601
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let long: u64 = if leap { 366 } else { 365 }
+        if left >= long {
+            left -= long
+            year += 1
+            continue
+        }
+        let lengths: [u64; 12] = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        let in_year = left
+        for m in 0..12u64 {
+            if left < lengths[m] { return (in_year, left + 1, m + 1) }
+            left -= lengths[m]
+        }
+    }
+}
+
+/// What `date_group`'s answers are called.
+pub fn group_label(i: u64) -> str {
+    let labels: Vec<str> = ["Today", "Yesterday", "This week", "Last week", "This month", "Last month", "This year", "Older"]
+    if i < labels.len() { labels[i].clone() } else { "" }
+}
+
+pub fn Entry.is_dir(e: Entry) -> bool { (e.attrs & ATTR_DIR) != 0 }
+
+pub fn Listing.name(l: Listing, entry: u64) -> str {
+    std.utf16.utf16_to_utf8_lossy(l.name_units(entry))
+}
+
+pub fn Listing.name_units(l: Listing, entry: u64) -> Vec<u16> {
+    let e = l.entries[entry]
+    let from = e.name_off.to_u64()
+    l.names.slice(from, from + e.name_len.to_u64())
+}
+
+/// Adds a file. `raw` is NUL-terminated or full.
+pub fn Listing.push(mut l: Listing, raw: [u16], attrs: u32, size: u64, mtime: u64) {
+    let off = l.names.len()
+    let n: u64 = 0
+    while n < raw.len() && raw[n] != 0 {
+        l.names.push(raw[n])
+        n += 1
+    }
+    l.entries.push(Entry { name_off: off.to_u32(), name_len: n.to_u32(), attrs, size, mtime })
+}
+
+/// 0 for punctuation, 1 for digits, 2 for letters: the order File Explorer uses.
+priv fn unit_class(u: u16) -> u32 {
+    if u >= '0' && u <= '9' { return 1 }
+    if (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || u >= 128 { return 2 }
+    0
+}
+
+priv fn is_digit(u: u16) -> bool { u >= '0' && u <= '9' }
+
+/// Compares case-folded names the way people count: `file2` before `file10`.
+pub fn natural_cmp(a: [u16], a_from: u64, a_to: u64, b: [u16], b_from: u64, b_to: u64) -> Ordering {
+    let i = a_from
+    let j = b_from
+    while i < a_to && j < b_to {
+        let x = a[i]
+        let y = b[j]
+        if is_digit(x) && is_digit(y) {
+            while i < a_to && a[i] == '0' { i += 1 }
+            while j < b_to && b[j] == '0' { j += 1 }
+            let i0 = i
+            let j0 = j
+            while i < a_to && is_digit(a[i]) { i += 1 }
+            while j < b_to && is_digit(b[j]) { j += 1 }
+            let by_len = (i - i0).cmp(j - j0)
+            if by_len != .Equal { return by_len }
+            for k in 0..(i - i0) {
+                let c = a[i0 + k].cmp(b[j0 + k])
+                if c != .Equal { return c }
+            }
+        } else {
+            if x != y {
+                let c = unit_class(x).cmp(unit_class(y))
+                if c != .Equal { return c }
+                return x.cmp(y)
+            }
+            i += 1
+            j += 1
+        }
+    }
+    (a_to - i).cmp(b_to - j)
+}
+
+/// Where the extension starts (after the dot), or `to` when there is none.
+pub fn ext_start(names: [u16], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from {
+        i -= 1
+        if names[i] == '.' {
+            return if i == from { to } else { i + 1 }
+        }
+    }
+    to
+}
+
+priv fn reverse(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater
+        .Equal => .Equal
+        .Greater => .Less
+    }
+}
+
+/// Rebuilds `order`. `fold` is `names` in lower case, unit for unit; `query` is lower case too.
+/// Folders come first unless they're mixed in, and equal keys fall back to the name. Sorting by date with `bounds`
+/// makes groups, and folders then come first in each one.
+pub fn Listing.arrange(mut l: Listing, fold: [u16], rules: Rules, query: [u16], bounds: [u64]) {
+    let order: Vec<u32> = Vec.with_capacity(l.entries.len())
+    for i in 0..l.entries.len() {
+        let e = l.entries[i]
+        if (e.attrs & ATTR_HIDDEN) != 0 && (!rules.hidden || ((e.attrs & ATTR_SYSTEM) != 0 && !rules.system)) { continue }
+        if rules.hide_dots && !rules.hidden && fold[e.name_off.to_u64()] == '.' { continue }
+        if query.len() > 0 {
+            let from = e.name_off.to_u64()
+            if !contains_units(fold, from, from + e.name_len.to_u64(), query) { continue }
+        }
+        order.push(i.to_u32())
+    }
+    let entries: view Vec<Entry> = l.entries
+    let grouped = rules.key == .Date && bounds.len() > 0
+    order.sort_by { a, b =>
+        let x = entries[a.to_u64()]
+        let y = entries[b.to_u64()]
+        if grouped {
+            let by_group = date_group(x.mtime, bounds).cmp(date_group(y.mtime, bounds))
+            if by_group != .Equal { return if rules.desc { by_group } else { reverse(by_group) } }
+        }
+        compare_entries(x, y, fold, rules)
+    }
+    let groups: Vec<Group> = []
+    if grouped {
+        for i in 0..order.len() {
+            let label = date_group(entries[order[i].to_u64()].mtime, bounds)
+            let n = groups.len()
+            if n > 0 && groups[n - 1].label == label { groups[n - 1].count += 1 } else { groups.push(Group { label, first: i, count: 1, open: true }) }
+        }
+    }
+    l.order = move order
+    l.groups = move groups
+}
+
+priv fn compare_entries(x: Entry, y: Entry, fold: [u16], rules: Rules) -> Ordering {
+    if !rules.mixed && x.is_dir() != y.is_dir() {
+        return if x.is_dir() { .Less } else { .Greater }
+    }
+    let xf = x.name_off.to_u64()
+    let xt = xf + x.name_len.to_u64()
+    let yf = y.name_off.to_u64()
+    let yt = yf + y.name_len.to_u64()
+    let first: Ordering = match rules.key {
+        .Name => .Equal
+        .Date => x.mtime.cmp(y.mtime)
+        .Size => x.size.cmp(y.size)
+        .Type => natural_cmp(fold, ext_start(fold, xf, xt), xt, fold, ext_start(fold, yf, yt), yt)
+    }
+    let c = if first == .Equal { natural_cmp(fold, xf, xt, fold, yf, yt) } else { first }
+    if rules.desc { reverse(c) } else { c }
+}
+
+pub fn contains_units(hay: [u16], from: u64, to: u64, needle: [u16]) -> bool {
+    let n = needle.len()
+    if n == 0 { return true }
+    if to - from < n { return false }
+    let last = to - n
+    let i = from
+    while i <= last {
+        if hay[i] == needle[0] {
+            let k: u64 = 1
+            while k < n && hay[i + k] == needle[k] { k += 1 }
+            if k == n { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The row whose name starts with `prefix` (lower case), searching from `start` and wrapping.
+pub fn Listing.find_prefix(l: Listing, fold: [u16], prefix: [u16], start: u64) -> Option<u64> {
+    let n = l.rows()
+    if n == 0 || prefix.len() == 0 { return .None }
+    for step in 0..n {
+        let row = (start + step) % n
+        let .Some(i) = l.entry_at(row) else { continue }
+        let e = l.entries[i]
+        let from = e.name_off.to_u64()
+        if e.name_len.to_u64() >= prefix.len() && contains_units(fold, from, from + prefix.len(), prefix) {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+/// The row showing the file called `name`, or `.None`.
+pub fn Listing.row_of(l: Listing, name: str) -> Option<u64> {
+    let want = std.utf16.utf8_to_utf16(name)
+    for i in 0..l.order.len() {
+        let e = l.entries[l.order[i].to_u64()]
+        if e.name_len.to_u64() == want.len() {
+            let from = e.name_off.to_u64()
+            if contains_units(l.names, from, from + want.len(), want) { return l.row_showing(i) }
+        }
+    }
+    .None
+}
+
+/// The rows showing these files, top to bottom. One pass, however many names there are.
+pub fn Listing.rows_of(l: Listing, names: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if names.len() == 0 { return out }
+    if names.len() == 1 {
+        if l.row_of(names[0]) is .Some(r) { out.push(r) }
+        return out
+    }
+    let wanted: Set<str> = Set.new()
+    for n in names { let _ = wanted.insert(n.clone()) }
+    for i in 0..l.order.len() {
+        if wanted.contains(l.name(l.order[i].to_u64())) {
+            if l.row_showing(i) is .Some(row) { out.push(row) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------------------------
+
+/// An owned copy of part of `s`.
+pub fn sub(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
+}
+
+/// The length of the part `Up` can't leave: `C:\`, or `\\server\share`.
+pub fn root_len(path: str) -> u64 {
+    if path.starts_with("\\\\") {
+        let server = path.find_from("\\", 2) ?? path.len()
+        if server >= path.len() { return path.len() }
+        return path.find_from("\\", server + 1) ?? path.len()
+    }
+    if path.len() >= 3 && path.byte(1) == ':' { return 3 }
+    path.len()
+}
+
+/// The folder above `path`, or `.None` at the top of a drive or share.
+pub fn parent_path(path: str) -> Option<str> {
+    let root = root_len(path)
+    if path.len() <= root { return .None }
+    let i = path.len()
+    while i > root {
+        i -= 1
+        if path.byte(i) == '\\' { break }
+    }
+    let end = if i <= root { root } else { i }
+    .Some(sub(path, 0, end))
+}
+
+/// The last part of a path: what a tab or crumb is called.
+pub fn leaf_name(path: str) -> str {
+    let root = root_len(path)
+    if path.len() <= root { return path.clone() }
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '\\' { i -= 1 }
+    sub(path, i, path.len())
+}
+
+pub struct Crumb { label: str, path: str }
+
+pub fn crumbs(path: str) -> Vec<Crumb> {
+    let out: Vec<Crumb> = []
+    let root = root_len(path)
+    let top = sub(path, 0, root)
+    let label = if top.len() == 3 { sub(top, 0, 2) } else { top.clone() }
+    out.push(Crumb { label, path: move top })
+    let i = root
+    while i < path.len() {
+        if path.byte(i) == '\\' {
+            i += 1
+            continue
+        }
+        let end = path.find_from("\\", i) ?? path.len()
+        out.push(Crumb { label: sub(path, i, end), path: sub(path, 0, end) })
+        i = end
+    }
+    out
+}
+
+/// Tidies a path typed or pasted into the address bar: quotes, forward slashes, trailing slashes.
+/// `.None` when it isn't an absolute path.
+pub fn clean_path(typed: str) -> Option<str> {
+    let s = typed.trim().replace("\"", "").replace("/", "\\")
+    if s.len() == 2 && s.byte(1) == ':' { s.push("\\") }
+    let drive = s.len() >= 3 && s.byte(1) == ':' && s.byte(2) == '\\'
+    let share = s.len() > 2 && s.starts_with("\\\\")
+    if !drive && !share { return .None }
+    while s.len() > root_len(s) && s.ends_with("\\") {
+        s = sub(s, 0, s.len() - 1)
+    }
+    .Some(move s)
+}
+
+/// Why `name` can't be a file name, or `.None` when it can.
+pub fn name_problem(name: str) -> Option<str> {
+    if name.trim().is_empty() { return .Some("Type a name first.") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            return .Some("A file name can't contain \\ / : * ? \" < > |")
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------------------------
+
+/// `1.4 MB`, with three digits at most. `units` is 0 to count in 1,024s, 1 in 1,000s, or 2 for every
+/// byte.
+pub fn format_size(bytes: u64, units: i32) -> str {
+    if units == 2 { return "${format_count(bytes)} B" }
+    let step: u64 = if units == 1 { 1000 } else { 1024 }
+    if bytes < step { return "$bytes B" }
+    let names: Vec<str> = [if units == 1 { "kB" } else { "KB" }, "MB", "GB", "TB", "PB", "EB"]
+    let unit: u64 = 0
+    let div: u64 = step
+    while bytes / div >= 1000 && unit < 5 {
+        unit += 1
+        div *= step
+    }
+    let whole = bytes / div
+    let label = names[unit]
+    if whole >= 10 { return "$whole $label" }
+    let tenth = (bytes % div) * 10 / div
+    "$whole.$tenth $label"
+}
+
+/// `2026-12-31 14:05`
+pub fn iso_time(year: u64, month: u64, day: u64, hour: u64, minute: u64) -> str {
+    "$year-${two_digits(month)}-${two_digits(day)} ${two_digits(hour)}:${two_digits(minute)}"
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A file's name without its extension. Names like `.gitignore` are all name.
+pub fn without_extension(name: str) -> str {
+    let dot = name.rfind(".") ?? return name.clone()
+    if dot == 0 { name.clone() } else { sub(name, 0, dot) }
+}
+
+/// The part after the last dot, in lower case, or nothing.
+pub fn extension_of(name: str) -> str {
+    let dot = name.rfind(".") ?? return ""
+    if dot == 0 { "" } else { std.text.ascii_lower_str(sub(name, dot + 1, name.len())) }
+}
+
+/// Whether the preview pane should show this file as text.
+pub fn is_text_name(name: str) -> bool {
+    let at = name.rfind(".") ?? return false
+    let ext = std.text.ascii_lower_str(sub(name, at + 1, name.len()))
+    let known: Vec<str> = [
+        "txt", "md", "log", "csv", "tsv", "json", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "html", "htm", "css", "js", "ts"
+        "jsx", "tsx", "py", "rs", "c", "h", "cpp", "hpp", "cs", "java", "go", "lua", "luau", "rb", "php", "sh", "bat", "cmd", "ps1"
+        "sql", "srt", "vtt", "blood", "gitignore", "env", "osu", "svg"
+    ]
+    known.contains(ext)
+}
+
+/// The start of a file as readable text: at most 80 lines, in UTF-8 or marked UTF-16.
+pub fn preview_text(bytes: [u8]) -> str {
+    let s = ""
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = []
+        let i: u64 = 2
+        while i + 1 < bytes.len() {
+            units.push(bytes[i].to_u16() | (bytes[i + 1].to_u16() << 8))
+            i += 2
+        }
+        s = std.utf16.utf16_to_utf8_lossy(units)
+    } else {
+        let from: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+        for b in bytes[from..bytes.len()] {
+            if b == 0 { return "" }
+        }
+        s = std.text.from_utf8_lossy(bytes[from..bytes.len()])
+    }
+    let out: Vec<str> = []
+    for line in s.lines() {
+        if out.len() >= 80 { break }
+        // Spaces take up the same room everywhere, and tabs don't.
+        out.push(line.replace("\t", "    "))
+    }
+    std.text.join(out, "\n")
+}
+
+/// `11 min ago`, for the last week. `.None` for anything older, or in the future. Both are FILETIMEs.
+pub fn format_ago(now: u64, then: u64) -> Option<str> {
+    let minute: u64 = 600_000_000
+    if then > now + minute { return .None }
+    let m = if now > then { (now - then) / minute } else { 0 }
+    if m < 1 { return .Some("Just now") }
+    if m < 60 { return .Some("$m min ago") }
+    if m < 24 * 60 { return .Some("${m / 60} h ago") }
+    if m < 7 * 24 * 60 { return .Some("${m / (24 * 60)} d ago") }
+    .None
+}
+
+/// `12,345`
+pub fn format_count(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn plural(n: u64, one: str, many: str) -> str {
+    let c = format_count(n)
+    if n == 1 { "$c $one" } else { "$c $many" }
+}

@@ -1,0 +1,332 @@
+namespace bloodyfiles
+
+priv fn lower(v: Vec<u16>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for u in v {
+        out.push(if u >= 'A' && u <= 'Z' { u + 32 } else { u })
+    }
+    out
+}
+
+priv fn listing(names: Vec<(str, u32, u64, u64)>) -> Listing {
+    let l = Listing.empty()
+    for n in names {
+        l.push(std.utf16.utf8_to_utf16(n.0), n.1, n.2, n.3)
+    }
+    l
+}
+
+priv fn shown(l: Listing) -> str {
+    let out: Vec<str> = []
+    for i in l.order { out.push(l.name(i.to_u64())) }
+    std.text.join(out, "|")
+}
+
+test "names sort like File Explorer: folders first, numbers by value" {
+    let l = listing([("file10.txt", 0, 1, 1), ("File2.txt", 0, 1, 1), ("zoo", 16, 0, 1), ("_a", 0, 1, 1), ("1.txt", 0, 1, 1), ("Alpha", 16, 0, 1)])
+    let fold = lower(l.names)
+    l.arrange(fold, Rules { key: .Name, hidden: true, system: true }, [], [])
+    assert shown(l) == "Alpha|zoo|_a|1.txt|File2.txt|file10.txt"
+    l.arrange(fold, Rules { key: .Name, desc: true, hidden: true, system: true }, [], [])
+    assert shown(l) == "zoo|Alpha|file10.txt|File2.txt|1.txt|_a"
+}
+
+test "size, date and type sorts fall back to the name" {
+    let l = listing([("b.txt", 0, 5, 30), ("a.zip", 0, 5, 10), ("c.doc", 0, 1, 20)])
+    let fold = lower(l.names)
+    l.arrange(fold, Rules { key: .Size, hidden: true, system: true }, [], [])
+    assert shown(l) == "c.doc|a.zip|b.txt"
+    l.arrange(fold, Rules { key: .Date, desc: true, hidden: true, system: true }, [], [])
+    assert shown(l) == "b.txt|c.doc|a.zip"
+    l.arrange(fold, Rules { key: .Type, hidden: true, system: true }, [], [])
+    assert shown(l) == "c.doc|b.txt|a.zip"
+}
+
+test "the filter ignores case and hidden files stay hidden" {
+    let l = listing([("Report.PDF", 0, 1, 1), ("notes.txt", 0, 1, 1), ("desktop.ini", 6, 1, 1)])
+    let fold = lower(l.names)
+    l.arrange(fold, Rules { key: .Name }, std.utf16.utf8_to_utf16("port"), [])
+    assert shown(l) == "Report.PDF"
+    l.arrange(fold, Rules { key: .Name }, [], [])
+    assert shown(l) == "notes.txt|Report.PDF"
+    l.arrange(fold, Rules { key: .Name, hidden: true, system: true }, [], [])
+    assert shown(l) == "desktop.ini|notes.txt|Report.PDF"
+}
+
+test "dates are grouped, folders first in each group, and headings take rows" {
+    // Bounds: today from 100, yesterday from 80, this week from 50.
+    let l = listing([("old.txt", 0, 1, 10), ("new.txt", 0, 1, 120), ("dir", 16, 0, 101), ("mid.txt", 0, 1, 85), ("older", 16, 0, 9)])
+    let fold = lower(l.names)
+    l.arrange(fold, Rules { key: .Date, desc: true, hidden: true, system: true }, [], [100, 80, 50])
+    assert shown(l) == "dir|new.txt|mid.txt|older|old.txt"
+    assert l.groups.len() == 3 && l.rows() == 8
+    assert group_label(l.groups[0].label) == "Today" && l.groups[2].label == 3
+    assert l.heading_at(0) == .Some(0) && l.heading_at(3) == .Some(1) && l.heading_at(5) == .Some(2) && l.heading_at(1) == .None
+    assert l.entry_at(0) == .None && l.entry_at(1) == .Some(2) && l.entry_at(4) == .Some(3) && l.entry_at(7) == .Some(0) && l.entry_at(8) == .None
+    assert l.row_of("mid.txt") == .Some(4) && l.rows_of(["old.txt", "dir"]) == [1, 7]
+    l.groups[0].open = false
+    assert l.rows() == 6 && l.heading_at(1) == .Some(1) && l.entry_at(2) == .Some(3)
+    assert l.row_of("dir") == .None && l.row_of("old.txt") == .Some(5)
+    // Oldest first turns the groups round too, and other sorts have none.
+    l.arrange(fold, Rules { key: .Date, hidden: true, system: true }, [], [100, 80, 50])
+    assert shown(l) == "older|old.txt|mid.txt|dir|new.txt"
+    l.arrange(fold, Rules { key: .Name, hidden: true, system: true }, [], [100, 80, 50])
+    assert l.groups.len() == 0 && l.rows() == 5 && l.entry_at(0) == .Some(2)
+}
+
+test "date groups start where the calendar says" {
+    assert calendar(0) == (0, 1, 1) && calendar(155_591) == (363, 30, 12)
+    assert calendar(155_287) == (59, 1, 3) && calendar(154_556) == (59, 29, 2) && calendar(155_228) == (0, 1, 1)
+    // Wednesday 30 December 2026, around noon.
+    let day: u64 = 864_000_000_000
+    let b = local_bounds(155_591 * day + day / 2, 0)
+    let days: Vec<u64> = []
+    for x in b { days.push(155_591 - x / day) }
+    assert days == [0, 1, 2, 9, 29, 59, 363]
+    // Where weeks start on Sunday or Saturday. Then on the first day of a week itself.
+    assert local_bounds(155_591 * day, 6)[2] == (155_591 - 3) * day && local_bounds(155_591 * day, 5)[2] == (155_591 - 4) * day
+    assert local_bounds(155_588 * day, 6)[2] == 155_588 * day
+}
+
+test "recent dates read as how long ago" {
+    let m: u64 = 600_000_000
+    let now = 500_000 * m
+    assert format_ago(now, now - m / 2) == .Some("Just now") && format_ago(now, now - 11 * m) == .Some("11 min ago")
+    assert format_ago(now, now - 200 * m) == .Some("3 h ago") && format_ago(now, now - 2000 * m) == .Some("1 d ago")
+    assert format_ago(now, now - 20_000 * m) == .None && format_ago(now, now + 5 * m) == .None
+}
+
+test "colours blend by their opacity" {
+    assert premultiplied(0x80FF_0000) == 0x8080_0000 && premultiplied(0xFF12_3456) == 0xFF12_3456
+    assert blend(0xFF00_0000, 0) == 0xFF00_0000 && blend(0x1234_5678, 0xFF01_0203) == 0xFF01_0203
+    let half = blend(0xFFFF_FFFF, 0x8000_0000)
+    assert (half >> 24) >= 0xFE && ((half >> 16) & 0xFF) >= 0x7D && ((half >> 16) & 0xFF) <= 0x80
+    assert colorref(0xFF11_2233) == 0x0033_2211
+}
+
+test "rows are found by name and by prefix, wrapping" {
+    let l = listing([("apple", 0, 1, 1), ("Banana", 0, 1, 1), ("blueberry", 0, 1, 1)])
+    let fold = lower(l.names)
+    l.arrange(fold, Rules { key: .Name, hidden: true, system: true }, [], [])
+    assert l.row_of("Banana") == .Some(1)
+    assert l.row_of("banana") == .None
+    assert l.rows_of(["blueberry", "gone", "apple"]) == [0, 2]
+    assert l.rows_of(["Banana"]) == [1]
+    assert l.rows_of(["gone"]).is_empty() && l.rows_of([]).is_empty()
+    assert l.find_prefix(fold, std.utf16.utf8_to_utf16("b"), 2) == .Some(2)
+    assert l.find_prefix(fold, std.utf16.utf8_to_utf16("a"), 2) == .Some(0)
+    assert l.find_prefix(fold, std.utf16.utf8_to_utf16("x"), 0) == .None
+}
+
+test "parents stop at the drive or share" {
+    assert parent_path("C:\\Users\\me") == .Some("C:\\Users")
+    assert parent_path("C:\\Users") == .Some("C:\\")
+    assert parent_path("C:\\") == .None
+    assert parent_path("\\\\nas\\media\\tv") == .Some("\\\\nas\\media")
+    assert parent_path("\\\\nas\\media") == .None
+}
+
+test "crumbs open every level of a path" {
+    let c = crumbs("C:\\Users\\me")
+    assert c.len() == 3
+    assert c[0].label == "C:" && c[0].path == "C:\\"
+    assert c[1].label == "Users" && c[1].path == "C:\\Users"
+    assert c[2].label == "me" && c[2].path == "C:\\Users\\me"
+    let s = crumbs("\\\\nas\\media\\tv")
+    assert s.len() == 2 && s[0].path == "\\\\nas\\media" && s[1].label == "tv"
+    assert crumbs("C:\\").len() == 1
+}
+
+test "typed paths are tidied, and relative ones refused" {
+    assert clean_path(" \"C:/Users/me/\" ") == .Some("C:\\Users\\me")
+    assert clean_path("d:") == .Some("d:\\")
+    assert clean_path("C:\\") == .Some("C:\\")
+    assert clean_path("\\\\nas\\media\\") == .Some("\\\\nas\\media")
+    assert clean_path("Users\\me") == .None
+    assert clean_path("") == .None
+}
+
+test "names, joins, sizes and counts" {
+    assert join_path("C:\\", "a") == "C:\\a" && join_path("C:\\b", "a") == "C:\\b\\a"
+    assert leaf_name("C:\\b\\a") == "a" && leaf_name("C:\\") == "C:\\"
+    assert name_problem("ok.txt") == .None
+    assert name_problem("a:b").is_some() && name_problem("  ").is_some()
+    assert format_size(0, 0) == "0 B" && format_size(1023, 0) == "1023 B"
+    assert format_size(1024, 0) == "1.0 KB" && format_size(1536, 0) == "1.5 KB"
+    assert format_size(2047, 0) == "1.9 KB" && format_size(52428800, 0) == "50 MB"
+    assert format_count(7) == "7" && format_count(1234567) == "1,234,567"
+    assert plural(1, "item", "items") == "1 item" && plural(2000, "item", "items") == "2,000 items"
+}
+
+test "Win32 structs match the Win64 SDK layout" {
+    assert std.mem.size_of<WndClassExW>() == 80
+    assert std.mem.size_of<Msg>() == 48
+    assert std.mem.size_of<PaintStruct>() == 72
+    assert std.mem.size_of<NmHdr>() == 24
+    assert std.mem.size_of<NmListView>() == 64
+    assert std.mem.size_of<NmCustomDraw>() == 80
+    assert std.mem.size_of<NmFindItem>() == 72
+    assert std.mem.size_of<LvItemW>() == 88
+    assert std.mem.size_of<LvColumnW>() == 56
+    assert std.mem.size_of<HdItemW>() == 72
+    assert std.mem.size_of<ActCtxW>() == 56
+    assert std.mem.size_of<FindData>() == 592
+    assert std.mem.size_of<ShFileInfoW>() == 696
+    assert std.mem.size_of<StartupInfoW>() == 104
+    assert std.mem.size_of<ProcessInfo>() == 24
+    assert std.mem.size_of<TrackMouse>() == 24
+    assert std.mem.size_of<ExecInfo>() == 112
+    assert std.mem.size_of<InvokeInfo>() == 104
+    assert std.mem.size_of<BitmapInfo>() == 44
+    assert std.mem.size_of<TextOptions>() == 72
+    assert std.mem.size_of<CopyData>() == 24
+    assert std.mem.size_of<FormatEtc>() == 32
+    assert std.mem.size_of<StgMedium>() == 24
+    assert std.mem.size_of<HitTest>() == 24
+    assert std.mem.size_of<MemoryCounters>() == 96
+    assert std.mem.size_of<ToolInfo>() == 72
+}
+
+test "drops copy, move or do nothing by File Explorer's rules" {
+    let f: Vec<str> = ["C:\\a\\x.txt"]
+    assert drop_effect(f, "C:\\b", 0, 7, 0) == DROP_MOVE && drop_effect(f, "D:\\b", 0, 7, 0) == DROP_COPY
+    assert drop_effect(f, "C:\\b", 8, 7, 0) == DROP_COPY && drop_effect(f, "D:\\b", 4, 7, 0) == DROP_MOVE
+    // Where it already is: nothing, unless Ctrl asks for a second copy.
+    assert drop_effect(f, "c:\\A", 0, 7, 0) == 0 && drop_effect(f, "C:\\a", 8, 7, 0) == DROP_COPY
+    // Not into itself or below, though a similar name is fine.
+    let d: Vec<str> = ["C:\\a\\dir"]
+    assert drop_effect(d, "C:\\a\\dir", 8, 7, 0) == 0 && drop_effect(d, "C:\\a\\DIR\\deep", 8, 7, 0) == 0 && drop_effect(d, "C:\\a\\dir2", 0, 7, 0) == DROP_MOVE
+    // Only what the other program allows.
+    assert drop_effect(f, "C:\\b", 0, DROP_COPY, 0) == DROP_COPY && drop_effect(f, "C:\\b", 8, DROP_MOVE, 0) == 0
+    assert drop_effect(f, "", 0, 7, 0) == 0 && drop_effect([], "C:\\b", 0, 7, 0) == 0
+}
+
+test "screen positions keep their sign" {
+    let p = point_of(0x0000_0064_FFFF_F100)
+    assert p.x == -3840 && p.y == 100
+}
+
+test "a job survives its file" {
+    let j = Job { verb: "copy", arg: "C:\\to", paths: ["C:\\a b.txt", "C:\\日本.txt"] }
+    let back = Job.decode(j.encode())
+    let .Some(k) = back else { fail NotFound {} }
+    assert k.verb == "copy" && k.arg == "C:\\to" && k.paths.len() == 2 && k.paths[1] == "C:\\日本.txt"
+    assert Job.decode("copy").is_none()
+}
+
+test "settings survive a round trip, and bad ones are ignored" {
+    let s = Settings.decode("width=900\nheight=12\nhidden=1\npin=C:\\a=b\nnonsense\nsort=9\nzoom=-1\nrows=x\naccent=9\n")
+    assert s.width == 900 && s.height == 760 && s.prefs.on(P_HIDDEN) && !s.prefs.on(P_SYSTEM)
+    assert s.pins.len() == 1 && s.pins[0] == "C:\\a=b"
+    assert s.prefs.get(P_SORT) == 0 && s.prefs.get(P_ZOOM) == 2 && s.prefs.get(P_ROWS) == 1 && s.prefs.get(P_ACCENT) == 0
+    let u = Settings.decode("theme=dark\ntheme=purple\n")
+    assert u.prefs.get(P_THEME) == THEME_DARK && Settings.decode(u.encode()).prefs.get(P_THEME) == THEME_DARK
+}
+
+test "settings of version 2 still count" {
+    let v = Settings.decode("width=1200\nheight=760\ntheme=light\nclosed=6\nhidden=0\nglass=0\ngroups=0\nside=1\npreview=0\n")
+    assert v.prefs.get(P_THEME) == THEME_LIGHT && v.prefs.get(P_MATERIAL) == MATERIAL_SOLID && v.closed_sections == 6
+    assert !v.prefs.on(P_GROUPS) && v.prefs.on(P_SIDE) && !v.prefs.on(P_PREVIEW)
+    assert Settings.decode("glass=1\n").prefs.get(P_MATERIAL) == 0
+}
+
+test "every setting has a place, a name and a sound default" {
+    let ids: Set<u64> = Set.new()
+    let names: Set<str> = Set.new()
+    let pages = page_list()
+    for s in specs() {
+        assert s.page < pages.len() && !s.title.is_empty() && s.note.len() <= 84
+        if s.id >= PREF_COUNT { continue }
+        assert ids.insert(s.id) && names.insert(s.key.clone()) && !s.key.is_empty() && s.icon != 0
+        assert s.allow(s.start) == s.start && s.allow(-1) == s.start && s.allow(99) == s.start
+    }
+    assert ids.len() == PREF_COUNT
+    for id in [B_START_FOLDER, B_OPEN_FILE, B_RESET_ALL, P_WATCH] { assert spec_of(id).is_some() }
+}
+
+test "every setting comes back as it was written, whatever it's set to" {
+    let s = Settings.new()
+    assert s.encode() == "width=1200\nheight=760\n"
+    for turn in 1..6i32 {
+        for k in specs() { if k.id < PREF_COUNT { s.prefs.v[k.id] = k.allow(turn) } }
+        s.prefs.v[P_ACCENT] = if turn == 2 { ACCENT_WINDOWS } else { ACCENT_OWN | 0x12_3456 }
+        let t = Settings.decode(s.encode())
+        for i in 0..PREF_COUNT { assert t.prefs.get(i) == s.prefs.get(i) }
+    }
+    let t = Settings.decode("folder=D:\\x=y\ntab=C:\\\ntab=C:\\日本\ntab_shown=1\nmaximized=1\nsorted=date-|C:\\A|b\nsorted=size|D:\\\nsorted=|C:\\\nsorted=age|C:\\\n")
+    let u = Settings.decode(t.encode())
+    assert u.folder == "D:\\x=y" && u.tabs.len() == 2 && u.tabs[1] == "C:\\日本" && u.current == 1 && u.maximized
+    assert u.sorts.len() == 2 && u.sorts[0].path == "C:\\A|b" && u.sorts[0].key == .Date && u.sorts[0].desc && u.sorts[1].key == .Size && !u.sorts[1].desc
+}
+
+test "folders remember their sorting, and the oldest give way" {
+    let s = Settings.new()
+    for i in 0..205u64 { s.remember_sort("C:\\$i", .Date, true) }
+    assert s.sorts.len() == 200 && s.sorts[0].path == "C:\\5"
+    s.remember_sort("c:\\100", .Size, false)
+    assert s.sorts.len() <= 200 && s.sorts[s.sorts.len() - 1].key == .Size
+    let n: u64 = 0
+    for o in s.sorts { if std.text.eq_ignore_ascii_case(o.path, "C:\\100") { n += 1 } }
+    assert n == 1
+}
+
+test "settings are found by any of their words" {
+    let found = find_specs("PREVIEW wid")
+    assert found.len() == 2 && found[0].control is .Heading && found[1].id == P_PREVIEW_WIDTH
+    let mica = find_specs("mica")
+    assert mica.len() == 2 && mica[1].id == P_MATERIAL
+    assert find_specs("zebra").is_empty() && find_specs("type a path").len() == 2
+}
+
+test "any accent can be read on dark and on light" {
+    assert accent_of(0, 0, true) == 0xFFFF_6369 && accent_of(0, 0, false) == 0xFFC6_282F
+    for c in [0x0000_00u32, 0xFF_FFFF, 0x00_78D4, 0xFF_FF00, 0x80_8080] {
+        let (_, _, pale) = to_hsl(accent_of(ACCENT_WINDOWS, c, true))
+        let (_, _, deep) = to_hsl(accent_of(ACCENT_OWN | c.to_i32(), 0, false))
+        assert pale > 0.66 && deep < 0.40
+    }
+    for c in [0xFF00_78D4u32, 0xFFE5_484D, 0xFF80_8080, 0xFF00_FF00, 0xFF12_0034] {
+        let (h, m, l) = to_hsl(c)
+        let back = from_hsl(h, m, l)
+        for shift in [0u32, 8, 16] {
+            let x = (c >> shift) & 0xFF
+            let y = (back >> shift) & 0xFF
+            assert x <= y + 1 && y <= x + 1
+        }
+    }
+}
+
+test "system files need both switches, dots hide, and folders can be mixed in" {
+    let l = listing([("b.txt", 0, 1, 1), ("desktop.ini", 6, 1, 1), ("secret", 2, 1, 1), ("c", 16, 0, 1), (".git", 16, 0, 1), ("a.txt", 4, 1, 1)])
+    let fold = lower(l.names)
+    l.arrange(fold, Rules {}, [], [])
+    assert shown(l) == ".git|c|a.txt|b.txt"
+    l.arrange(fold, Rules { system: true, hide_dots: true }, [], [])
+    assert shown(l) == "c|a.txt|b.txt"
+    l.arrange(fold, Rules { hidden: true, hide_dots: true, mixed: true }, [], [])
+    assert shown(l) == ".git|a.txt|b.txt|c|secret"
+    l.arrange(fold, Rules { hidden: true, system: true }, [], [])
+    assert shown(l) == ".git|c|a.txt|b.txt|desktop.ini|secret"
+}
+
+test "sizes, dates and names can be written other ways" {
+    assert format_size(999, 1) == "999 B" && format_size(1000, 1) == "1.0 kB" && format_size(52_428_800, 1) == "52 MB" && format_size(1_234_567, 2) == "1,234,567 B"
+    assert iso_time(2026, 3, 9, 7, 5) == "2026-03-09 07:05"
+    assert without_extension("a.b.txt") == "a.b" && without_extension(".gitignore") == ".gitignore" && without_extension("none") == "none"
+    assert extension_of("A.TXT") == "txt" && extension_of(".gitignore") == "" && extension_of("none") == ""
+
+    assert format_memory(3_565_158) == "3.4 MB"
+}
+
+test "files can always be moved or always copied" {
+    let f: Vec<str> = ["C:\\a\\x.txt"]
+    assert drop_effect(f, "D:\\b", 0, 7, 1) == DROP_MOVE && drop_effect(f, "C:\\b", 0, 7, 2) == DROP_COPY
+    assert drop_effect(f, "D:\\b", 8, 7, 1) == DROP_COPY && drop_effect(f, "C:\\b", 4, 7, 2) == DROP_MOVE && drop_effect(f, "C:\\b", 0, 7, 3) == DROP_MOVE
+}
+
+test "text previews are readable, and binary files have none" {
+    assert is_text_name("a.TXT") && is_text_name("x.y.json") && !is_text_name("a.png") && !is_text_name("txt")
+    assert preview_text(std.bytes.of_str("a\tb\r\nc")) == "a    b\nc"
+    assert preview_text([0xFF, 0xFE, 65, 0, 66, 0]) == "AB" && preview_text([0xEF, 0xBB, 0xBF, 67]) == "C"
+    assert preview_text([65, 0, 1]) == "" && preview_text([]) == ""
+}

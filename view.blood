@@ -1,0 +1,822 @@
+/// The window's state, its layout and colours, and everything around the file list: tabs, address
+/// bar, toolbar, sidebar, preview and status. `app.blood` draws the list's own rows.
+namespace bloodyfiles
+
+@derive(Copy, Eq)
+pub enum Hit {
+    None
+    Tab(u64)
+    CloseTab(u64)
+    NewTab
+    SideToggle
+    Back
+    Forward
+    Up
+    Refresh
+    Home
+    Crumb(u64)
+    Address
+    Search
+    ClearSearch
+    /// A toolbar button, by the command it runs.
+    Tool(i32)
+    Section(u64)
+    Place(u64)
+    Bin
+    Settings
+    /// The scroll bar of the list, or of Settings.
+    Scroll
+    // On the Settings page: a page, a setting, the arrow that puts one back, a color, and the strip
+    // of all colors.
+    Page(u64)
+    Setting(u64)
+    Undo(u64)
+    Swatch(u64)
+    Hue
+}
+
+@derive(Copy)
+pub struct HitBox { rect: Rect, hit: Hit }
+
+/// Where files being dragged would land.
+@derive(Copy, Eq)
+pub enum Drop { None, Here, Row(u64), On(Hit) }
+
+/// What painting and layout need, and window handles. It never owns anything, so it's copied freely.
+@derive(Copy)
+pub struct Ui {
+    main: u64 = 0
+    list: u64 = 0
+    header: u64 = 0
+    address: u64 = 0
+    search: u64 = 0
+    /// Windows' little window for tips.
+    tips: u64 = 0
+    /// Where the text of the tip is, for Windows to copy.
+    tip_text: u64 = 0
+    /// The monitor's scale and the size chosen in Settings, together.
+    dpi: u32 = 96
+    font: u64 = 0
+    bold: u64 = 0
+    small: u64 = 0
+    mono: u64 = 0
+    /// For the headings on the Settings page.
+    title: u64 = 0
+    /// Bigger than any text drawn: it makes the column header as tall as it should be.
+    tall: u64 = 0
+    glyphs: u64 = 0
+    tiny_glyphs: u64 = 0
+    huge_glyphs: u64 = 0
+    theme: u64 = 0
+    /// Windows' shared icons, and the empty list whose height sets the rows' height.
+    icons: u64 = 0
+    /// Windows' large icons, for a monitor sharper than the one its small ones were made for.
+    big_icons: u64 = 0
+    spacer: u64 = 0
+    /// The row under the mouse, or -1.
+    hot_row: i64 = -1
+    dark: bool = false
+    glass: bool = false
+    /// Whether the tab in front shows Settings.
+    page: bool = false
+    prefs: Prefs = Prefs {}
+    /// The accent color for this theme, and Windows' own.
+    accent: u32 = 0
+    system_accent: u32 = 0
+    /// Windows draws the minimise, maximise and close buttons in this corner.
+    caption_width: i32 = 0
+    caption_height: i32 = 0
+}
+
+pub struct Tab {
+    path: str
+    back: Vec<str>
+    forward: Vec<str>
+    key: SortKey
+    desc: bool
+}
+
+@derive(Copy, Eq)
+pub enum PlaceKind { Home, Folder, Pin, Drive, Cloud }
+
+pub struct Place {
+    kind: PlaceKind
+    label: str
+    path: str
+    glyph: u16
+    /// Drives only: "120 GB free", and how full it is out of 1000.
+    detail: str
+    used: u32
+}
+
+/// The sidebar's headings, and which one each kind of place is under. Home has none.
+pub const SECTION_COUNT: u64 = 3
+fn section_of(k: PlaceKind) -> u64 {
+    match k {
+        .Home => 0
+        .Folder | .Pin => 1
+        .Drive => 2
+        .Cloud => 3
+    }
+}
+
+/// What a kind of file is called, and its icon in the system image list.
+pub struct Kind { icon: i32, label: str, own_icon: bool }
+
+/// The file shown in the preview pane. Its picture and text arrive a moment after the rest.
+pub struct Preview {
+    path: str = ""
+    /// Counts previews, so an answer for an earlier file is ignored.
+    id: u64 = 0
+    title: str = ""
+    kind: str = ""
+    size: str = ""
+    when: str = ""
+    bitmap: u64 = 0
+    width: i32 = 0
+    height: i32 = 0
+    text: str = ""
+}
+
+pub struct App {
+    ui: Ui
+    tabs: Vec<Tab>
+    current: u64
+    listing: Listing
+    /// Counts folder reads, so a slow one that finishes late is ignored.
+    read_id: u64
+    loading: bool
+    read_ms: u64
+    refresh_due: bool
+    /// The change notification handle for the folder shown, or 0.
+    watch: u64
+    query: str
+    page: Page
+    /// The folder to start in, when that's what Settings says.
+    start_folder: str
+    /// Date groups that are closed, one bit each.
+    closed_groups: u64
+    /// Sidebar sections that are closed, one bit each.
+    closed_sections: u64
+    /// How each folder was last sorted, and the Downloads folder, which can start newest first.
+    sorts: Vec<Sorted>
+    downloads: str
+    /// The tabs closed last, to open again.
+    closed_tabs: Vec<str>
+    /// Names to select when the next read arrives.
+    select_next: Vec<str>
+    rename_next: bool
+    /// Whether the rename box was asked for. With one click to open, Windows would show it too often.
+    may_rename: bool
+    /// The full path of the file being renamed.
+    renaming: str
+    places: Vec<Place>
+    pins: Vec<str>
+    kinds: Map<str, Kind>
+    /// Icons of files that carry their own (`.exe`, `.lnk`), by name, for the folder shown.
+    icons: Map<str, i32>
+    icons_asked: Set<str>
+    preview: Preview
+    drop: Drop
+    drag: Drag
+    top_hits: Vec<HitBox>
+    tool_hits: Vec<HitBox>
+    side_hits: Vec<HitBox>
+    hot: Hit
+    address_open: bool
+    search_open: bool
+    selected: u64
+    selected_bytes: u64
+    can_paste: bool
+    /// Where the list is scrolled to, how far down the scroll bar's thumb it's being dragged, or
+    /// -1, and the size of the list's visible part.
+    scroll: ScrollInfo
+    grab: i32
+    cut: Point
+    side_scroll: i32
+    side_height: i32
+    width: i32
+    height: i32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Colours and layout
+// ---------------------------------------------------------------------------------------------
+
+/// Colours are 0xAARRGGBB. Most are see-through layers, so they suit glass and plain windows alike.
+@derive(Copy)
+pub struct Skin {
+    /// Behind everything. Fully see-through when Windows draws glass there.
+    base: u32
+    card: u32
+    card_edge: u32
+    field: u32
+    field_edge: u32
+    /// Behind a text box that's in use. Solid, as Windows draws text boxes without transparency.
+    typing: u32
+    hover: u32
+    active: u32
+    active_edge: u32
+    select: u32
+    line: u32
+    text: u32
+    dim: u32
+    faint: u32
+    accent: u32
+    /// On top of the accent.
+    on_accent: u32
+    /// Icons in the sidebar and toolbar.
+    icon: u32
+    /// A card on the Settings page.
+    panel: u32
+    panel_edge: u32
+    /// Every other row, when they're striped.
+    stripe: u32
+}
+
+pub fn skin_of(ui: Ui) -> Skin {
+    let c = ui.accent & 0xFF_FFFF
+    let tint = ui.prefs.on(P_TINT)
+    if ui.dark {
+        let black = ui.prefs.get(P_THEME) == THEME_BLACK
+        Skin {
+            base: if ui.glass { 0 } else if black { 0xFF00_0000 } else { 0xFF17_1719 }
+            card: if ui.glass { 0xA011_1114 } else if black { 0xFF09_090B } else { 0xFF1E_1E21 }
+            card_edge: 0x1CFF_FFFF, field: 0x12FF_FFFF, field_edge: 0x20FF_FFFF, typing: 0xFF2A_2A2F, hover: 0x16FF_FFFF
+            active: 0x22FF_FFFF, active_edge: 0x30FF_FFFF, select: 0x4600_0000 | c, line: 0x1AFF_FFFF
+            text: 0xFFF4_F4F6, dim: 0xFFAD_ADB6, faint: 0xFF73_737D, accent: 0xFF00_0000 | c, on_accent: 0xFF1A_1A1E
+            icon: if tint { 0xFF00_0000 | c } else { 0xFFD6_D6DC }, panel: 0x0CFF_FFFF, panel_edge: 0x14FF_FFFF, stripe: 0x09FF_FFFF
+        }
+    } else {
+        Skin {
+            // Text on light glass needs some white behind it, or a colorful wallpaper drowns it.
+            base: if !ui.glass { 0xFFEF_EFF2 } else if ui.prefs.get(P_MATERIAL) == MATERIAL_GLASS { 0xA0FF_FFFF } else { 0 }
+            card: 0xFFFF_FFFF
+            card_edge: 0x1A00_0000, field: 0xFFFF_FFFF, field_edge: 0x2200_0000, typing: 0xFFFF_FFFF, hover: 0x1000_0000
+            active: 0x1600_0000 | c, active_edge: 0x3000_0000 | c, select: 0x2800_0000 | c, line: 0x1600_0000
+            text: 0xFF1A_1A1E, dim: 0xFF5C_5C66, faint: 0xFFA2_A2AC, accent: 0xFF00_0000 | c, on_accent: 0xFFFF_FFFF
+            icon: if tint { 0xFF00_0000 | c } else { 0xFF46_464F }, panel: 0x0700_0000, panel_edge: 0x1200_0000, stripe: 0x0800_0000
+        }
+    }
+}
+
+/// Works out the accent color again, after the theme or the setting changed.
+pub fn Ui.recolor(mut ui: Ui) { ui.accent = accent_of(ui.prefs.get(P_ACCENT), ui.system_accent, ui.dark) }
+
+pub fn Ui.px(ui: Ui, n: i32) -> i32 { (n * ui.dpi.to_i32() + 48) / 96 }
+
+/// How round a corner is: `n`, or less when Settings says so.
+pub fn Ui.round(ui: Ui, n: i32) -> i32 {
+    match ui.prefs.get(P_CORNERS) {
+        0 => ui.px(n)
+        1 => ui.px(smaller(n, 3))
+        _ => 0
+    }
+}
+
+/// The same for things that are round all the way, `h` tall.
+pub fn Ui.pill(ui: Ui, h: i32) -> i32 {
+    match ui.prefs.get(P_CORNERS) {
+        0 => h / 2
+        1 => ui.px(4)
+        _ => 0
+    }
+}
+
+/// How a file's date is written: how long ago, the full date, or the international way.
+pub fn Ui.when(ui: Ui, now: u64, then: u64) -> str needs { Win } {
+    let style = ui.prefs.get(P_DATES)
+    if style == 0 { if format_ago(now, then) is .Some(ago) { return ago } }
+    format_time(then, style == 2)
+}
+
+pub fn Ui.size(ui: Ui, bytes: u64) -> str { format_size(bytes, ui.prefs.get(P_UNITS)) }
+
+/// What the list calls a file.
+pub fn Ui.shown_name(ui: Ui, name: str, dir: bool) -> str { if dir || ui.prefs.on(P_EXTENSIONS) { name.clone() } else { without_extension(name) } }
+
+@derive(Copy)
+pub struct Layout {
+    tabs: Rect = Rect {}
+    nav: Rect = Rect {}
+    address: Rect = Rect {}
+    search: Rect = Rect {}
+    side: Rect = Rect {}
+    /// The Recycle Bin and Settings, which stay put when the sidebar scrolls.
+    foot: Rect = Rect {}
+    card: Rect = Rect {}
+    tools: Rect = Rect {}
+    list: Rect = Rect {}
+    bar: Rect = Rect {}
+    preview: Rect = Rect {}
+    status: Rect = Rect {}
+    /// Only for Settings: the list of pages, and the page.
+    column: Rect = Rect {}
+    view: Rect = Rect {}
+}
+
+fn by_width(ui: Ui, id: u64, narrow: i32, normal: i32, wide: i32) -> i32 {
+    ui.px(match ui.prefs.get(id) {
+        0 => narrow
+        1 => normal
+        _ => wide
+    })
+}
+
+pub fn layout_of(ui: Ui, w: i32, h: i32) -> Layout {
+    let gap = ui.px(8)
+    let tabs = Rect { right: w, bottom: ui.px(42) }
+    let nav = Rect { top: tabs.bottom, right: w, bottom: tabs.bottom + ui.px(46) }
+    let side_w = if ui.prefs.on(P_SIDE) && w >= ui.px(620) { by_width(ui, P_SIDE_WIDTH, 190, 232, 300) } else { 0 }
+    let field = Rect { left: gap + ui.px(38) * 4 + ui.px(4), top: nav.top + ui.px(5), right: w - gap, bottom: nav.bottom - ui.px(6) }
+    let search_w = if w < ui.px(720) { smaller(ui.px(140), field.width() * 2 / 5) } else { ui.px(230) }
+    let card = Rect { left: if side_w > 0 { side_w } else { gap }, top: nav.bottom, right: w - gap, bottom: larger(h - gap, nav.bottom) }
+    let foot = Rect { top: larger(h - ui.px(if ui.prefs.on(P_BIN) { 86 } else { 52 }), nav.bottom), right: side_w, bottom: h }
+    let out = Layout {
+        tabs, nav, card, foot
+        address: Rect { right: field.right - search_w - gap, ..field }
+        search: Rect { left: field.right - search_w, ..field }
+        side: Rect { top: nav.bottom, right: side_w, bottom: foot.top }
+    }
+    if ui.page {
+        // In a small window the pages are only icons.
+        let column_w = if card.width() >= ui.px(660) { ui.px(212) } else { ui.px(54) }
+        let top = smaller(card.top + ui.px(58), card.bottom)
+        let bottom = larger(card.bottom - ui.px(8), top)
+        out.column = Rect { left: card.left + 1, top, right: card.left + column_w, bottom }
+        out.view = Rect { left: out.column.right, top, right: card.right - ui.px(13), bottom }
+        out.bar = Rect { left: out.view.right, right: card.right - 1, ..out.view }
+        return out
+    }
+    // Without the toolbar or the status bar, a small gap keeps the card's round corners clear.
+    out.tools = Rect { bottom: smaller(card.top + ui.px(if ui.prefs.on(P_TOOLBAR) { 46 } else { 6 }), card.bottom), ..card }
+    out.status = Rect { top: larger(card.bottom - ui.px(if ui.prefs.on(P_STATUS) { 32 } else { 6 }), out.tools.bottom), ..card }
+    let preview_w = if ui.prefs.on(P_PREVIEW) { by_width(ui, P_PREVIEW_WIDTH, 230, 290, 390) } else { 0 }
+    if card.width() < preview_w + ui.px(470) { preview_w = 0 }
+    let bar_right = card.right - 1 - preview_w
+    out.list = Rect { left: card.left + 1, top: out.tools.bottom, right: bar_right - ui.px(12), bottom: out.status.top }
+    out.bar = Rect { left: out.list.right, right: bar_right, ..out.list }
+    out.preview = Rect { left: bar_right, right: card.right - 1, ..out.list }
+    out
+}
+
+/// The part of the scroll bar that moves, or an empty box when every row shows.
+pub fn App.thumb(a: App) -> Rect {
+    let ui = a.ui
+    let l = a.layout()
+    let n = a.scroll.max - a.scroll.min + 1
+    let page = a.scroll.page.to_i32()
+    let track = a.track(l)
+    if page <= 0 || n <= page || track.height() < ui.px(40) { return Rect {} }
+    let h = larger(track.height() * page / n, ui.px(32))
+    let top = track.top + ((track.height() - h).to_i64() * a.scroll.pos.to_i64() / (n - page).to_i64()).to_i32()
+    Rect { left: l.bar.left, top, right: l.bar.right, bottom: top + h }
+}
+
+/// Where the thumb can be: beside the rows, below the column titles.
+pub fn App.track(a: App, l: Layout) -> Rect { Rect { top: l.bar.top + a.ui.px(if a.ui.page { 2 } else { 36 }), bottom: l.bar.bottom - a.ui.px(4), ..l.bar } }
+
+pub fn App.layout(a: App) -> Layout { layout_of(a.ui, a.width, a.height) }
+
+pub fn App.hit_test(a: App, x: i32, y: i32) -> Hit {
+    // Later boxes are drawn on top.
+    let i = a.top_hits.len()
+    while i > 0 {
+        i -= 1
+        if a.top_hits[i].rect.contains(x, y) { return a.top_hits[i].hit }
+    }
+    for b in a.tool_hits {
+        if b.rect.contains(x, y) { return b.hit }
+    }
+    let l = a.layout()
+    if l.bar.contains(x, y) && !a.thumb().is_empty() { return .Scroll }
+    for b in a.side_hits {
+        let fixed = b.hit == .Bin || b.hit == .Settings
+        if b.rect.contains(x, y) && (fixed || l.side.contains(x, y)) { return b.hit }
+    }
+    if a.ui.page { a.page_hit(l, x, y) } else { .None }
+}
+
+/// Where a button or row is, or an empty box.
+pub fn App.box_of(a: App, hit: Hit) -> Rect {
+    if hit == .None { return Rect {} }
+    match hit {
+        .Tool(_) => find_box(a.tool_hits, hit)
+        .Section(_) | .Place(_) | .Bin | .Settings => find_box(a.side_hits, hit)
+        .Page(_) | .Setting(_) | .Undo(_) | .Swatch(_) | .Hue => find_box(a.page.hits, hit)
+        _ => find_box(a.top_hits, hit)
+    }
+}
+
+fn find_box(list: Vec<HitBox>, hit: Hit) -> Rect {
+    for b in list {
+        if b.hit == hit { return b.rect }
+    }
+    Rect {}
+}
+
+/// The part of the window to redraw when the mouse moves onto or off `hit`.
+pub fn App.zone_of(a: App, hit: Hit) -> Rect {
+    let l = a.layout()
+    match hit {
+        .None => Rect {}
+        .Scroll => l.bar
+        .Tool(_) => l.tools
+        .Section(_) | .Place(_) | .Bin | .Settings => Rect { bottom: l.foot.bottom, ..l.side }
+        .Page(_) | .Setting(_) | .Undo(_) | .Swatch(_) | .Hue => a.page_zone(hit)
+        _ => Rect { right: l.tabs.right, bottom: l.nav.bottom }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------------------------
+
+/// Draws the parts of the window that `dirty` touches, each on its own canvas to keep them small.
+pub fn App.paint(mut a: App, dc: u64, dirty: Rect) needs { Win, Gfx, std.Unsafe } {
+    let l = a.layout()
+    let zones: [Rect; 6] = [
+        Rect { right: l.tabs.right, bottom: l.nav.bottom }
+        Rect { top: l.nav.bottom, right: l.card.left, bottom: l.foot.bottom }
+        Rect { left: l.card.left, top: l.card.top, right: l.tabs.right, bottom: l.list.top }
+        Rect { left: l.card.left, top: l.list.top, right: l.list.left, bottom: l.list.bottom }
+        Rect { left: l.list.right, top: l.list.top, right: l.tabs.right, bottom: l.list.bottom }
+        Rect { left: l.card.left, top: l.list.bottom, right: l.tabs.right, bottom: l.foot.bottom }
+    ]
+    let s = skin_of(a.ui)
+    for i in 0..(if a.ui.page { 2u64 } else { 6u64 }) {
+        let area = zones[i].within(dirty)
+        if area.is_empty() { continue }
+        let v = Canvas.open(dc, area, a.ui.theme)
+        if s.base != 0 { v.clear(area, s.base) }
+        // Windows draws its own buttons over bare glass, so white glass fades out towards them.
+        if i == 0 && a.ui.glass && s.base != 0 {
+            let buttons = Rect { left: l.tabs.right - a.ui.caption_width, right: l.tabs.right, bottom: a.ui.caption_height }
+            v.clear_around(buttons, a.ui.px(64), s.base)
+        }
+        if i > 1 {
+            let edge = if a.drop == .Here { s.accent } else { s.card_edge }
+            v.shape(l.card, a.ui.round(9), s.card, edge)
+        }
+        match i {
+            0 => {
+                a.top_hits.clear()
+                a.paint_tabs(v, l, s)
+                a.paint_nav(v, l, s)
+            }
+            1 => a.paint_side(v, l, s)
+            2 => a.paint_tools(v, l.tools, s)
+            4 => {
+                a.paint_bar(v, s)
+                a.paint_preview(v, l.preview, s)
+            }
+            5 => a.paint_status(v, l.status, s)
+            _ => {}
+        }
+        v.close()
+    }
+    if a.ui.page { a.paint_page(dc, dirty, l, s) }
+}
+
+/// The slim scroll bar.
+pub fn App.paint_bar(a: App, v: Canvas, s: Skin) needs { Gfx, std.Unsafe } {
+    let t = a.thumb()
+    let style = a.ui.prefs.get(P_BAR)
+    if t.is_empty() || style == 2 { return }
+    let hot = a.hot == .Scroll || a.grab >= 0
+    let w = a.ui.px(if hot || style == 1 { 6 } else { 3 })
+    v.shape(t.middle(w, t.height()), a.ui.pill(w), if hot { s.dim } else { s.faint }, 0)
+}
+
+/// How a button, tab or row looks with the mouse, or dragged files, over it.
+fn App.paint_state(a: App, v: Canvas, r: Rect, radius: i32, hit: Hit, active: bool, s: Skin) needs { Gfx, std.Unsafe } {
+    if a.drop == Drop.On(hit) {
+        v.shape(r, radius, s.select, s.accent)
+    } else if active {
+        v.shape(r, radius, s.active, s.active_edge)
+    } else if a.hot == hit {
+        v.shape(r, radius, s.hover, 0)
+    }
+}
+
+/// A row in a list down the side. The one that's open gets a mark at its left.
+pub fn App.paint_row_state(a: App, v: Canvas, r: Rect, hit: Hit, open: bool, focused: bool, s: Skin) needs { Gfx, std.Unsafe } {
+    a.paint_state(v, r, a.ui.round(7), hit, false, s)
+    if open {
+        v.shape(r, a.ui.round(7), s.active, if focused { s.accent } else { 0 })
+        let mark = r.middle(a.ui.px(3), a.ui.px(16))
+        v.shape(Rect { left: r.left, right: r.left + a.ui.px(3), ..mark }, a.ui.pill(a.ui.px(3)), s.accent, 0)
+    }
+}
+
+fn App.paint_tabs(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    let line = Rect { top: ui.px(6), bottom: ui.px(38) }
+    let toggle = Rect { left: ui.px(8), right: ui.px(42), ..line }
+    a.paint_state(v, toggle, ui.round(7), .SideToggle, false, s)
+    v.glyph(ui.glyphs, 0xE90C, toggle, s.text)
+    a.top_hits.push(HitBox { rect: toggle, hit: .SideToggle })
+    let n = a.tabs.len().to_i32()
+    let x = ui.px(48)
+    // The strip's right end stays free, to drag the window by.
+    let room = l.tabs.right - larger(ui.caption_width, ui.px(138)) - x - ui.px(70)
+    let most = ui.px(214)
+    let same = larger(if n * most <= room { most } else { room / n }, ui.px(40))
+    let widths: Vec<i32> = []
+    let total: i32 = 0
+    for t in a.tabs {
+        let w = same
+        if ui.prefs.get(P_TAB_WIDTH) == 1 { w = smaller(larger(text_width(v.dc, ui.font, tab_title(t.path)) + ui.px(82), ui.px(112)), ui.px(280)) }
+        widths.push(w)
+        total += w
+    }
+    let closes = ui.prefs.get(P_TAB_CLOSE)
+    for i in 0..a.tabs.len() {
+        // Names that don't all fit get the same width after all.
+        let w = if total <= room { widths[i] } else { same }
+        let r = Rect { left: x, right: x + w - ui.px(5), ..line }
+        let here = a.tabs[i].path.clone()
+        let active = i == a.current
+        let hot = a.hot == Hit.Tab(i) || a.hot == Hit.CloseTab(i)
+        let lit = Hit.Tab(i)
+        if hot && !active { v.shape(r, ui.pill(r.height()), s.hover, 0) } else { a.paint_state(v, r, ui.pill(r.height()), lit, active, s) }
+        a.top_hits.push(HitBox { rect: r, hit: lit })
+        let close = Rect { left: r.right - ui.px(29), top: r.top + ui.px(4), right: r.right - ui.px(5), bottom: r.bottom - ui.px(4) }
+        let shows_close = (w > ui.px(80) || (active && w > ui.px(56))) && (closes == 0 || (closes == 1 && active))
+        let label = Rect { left: r.left + ui.px(12), right: if shows_close { close.left - ui.px(2) } else { r.right - ui.px(8) }, ..r }
+        if w > ui.px(110) {
+            v.glyph(ui.glyphs, if here == PAGE { 0xE713 } else { 0xE8B7 }, Rect { right: label.left + ui.px(18), ..label }, if active { s.icon } else { s.dim })
+            label.left += ui.px(25)
+        }
+        v.text(ui.font, tab_title(here), label, if active { s.text } else { s.dim }, 0)
+        if shows_close {
+            if a.hot == Hit.CloseTab(i) { v.shape(close, ui.pill(close.height()), s.active, 0) }
+            v.glyph(ui.tiny_glyphs, 0xE8BB, close, if active || hot { s.text } else { s.dim })
+            a.top_hits.push(HitBox { rect: close, hit: .CloseTab(i) })
+        }
+        x += w
+    }
+    let add = Rect { left: x, right: x + ui.px(32), ..line }
+    a.paint_state(v, add, ui.pill(add.height()), .NewTab, false, s)
+    v.glyph(ui.tiny_glyphs, 0xE710, add, s.text)
+    a.top_hits.push(HitBox { rect: add, hit: .NewTab })
+    // Windows' own buttons show through here.
+    v.clear(Rect { left: l.tabs.right - ui.caption_width, right: l.tabs.right, bottom: ui.caption_height }, 0)
+}
+
+fn App.paint_nav(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    let can_back = a.tabs[a.current].back.len() > 0
+    let can_forward = a.tabs[a.current].forward.len() > 0
+    let can_up = parent_path(a.tabs[a.current].path).is_some()
+    let buttons: Vec<(Hit, u16, bool)> = [(Hit.Back, 0xE72B, can_back), (Hit.Forward, 0xE72A, can_forward), (Hit.Up, 0xE74A, can_up), (Hit.Refresh, 0xE72C, !ui.page)]
+    let x = ui.px(8)
+    for b in buttons {
+        let r = Rect { left: x, top: l.address.top, right: x + ui.px(34), bottom: l.address.bottom }
+        if b.2 {
+            a.paint_state(v, r, ui.round(7), b.0, false, s)
+            a.top_hits.push(HitBox { rect: r, hit: b.0 })
+        }
+        v.glyph(ui.glyphs, b.1, r, if b.2 { s.text } else { s.faint })
+        x += ui.px(38)
+    }
+    let round = ui.pill(l.address.height())
+    v.shape(l.address, round, if a.address_open { s.typing } else { s.field }, if a.address_open { s.accent } else { s.field_edge })
+    a.top_hits.push(HitBox { rect: l.address, hit: .Address })
+    if !a.address_open { a.paint_crumbs(v, l.address.inset(ui.px(8), ui.px(4)), s) }
+    let used = a.search_open || !a.query.is_empty()
+    v.shape(l.search, round, if a.search_open { s.typing } else { s.field }, if used { s.accent } else { s.field_edge })
+    v.glyph(ui.tiny_glyphs, 0xE721, Rect { left: l.search.left + ui.px(6), right: l.search.left + ui.px(32), ..l.search }, s.dim)
+    a.top_hits.push(HitBox { rect: l.search, hit: .Search })
+    if !a.search_open {
+        let words = Rect { left: l.search.left + ui.px(34), right: l.search.right - ui.px(32), ..l.search }
+        if a.query.is_empty() { v.text(ui.font, if ui.page { "Search settings" } else { "Filter" }, words, s.dim, 0) } else { v.text(ui.font, a.query, words, s.text, 0) }
+    }
+    if !a.query.is_empty() {
+        let clear = Rect { left: l.search.right - ui.px(30), right: l.search.right - ui.px(5), ..l.search.inset(0, ui.px(5)) }
+        a.paint_state(v, clear, ui.pill(clear.height()), .ClearSearch, false, s)
+        v.glyph(ui.tiny_glyphs, 0xE8BB, clear, s.dim)
+        a.top_hits.push(HitBox { rect: clear, hit: .ClearSearch })
+    }
+}
+
+fn App.paint_crumbs(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    let home = Rect { right: area.left + ui.px(28), ..area }
+    a.paint_state(v, home, ui.round(6), .Home, false, s)
+    v.glyph(ui.glyphs, 0xE80F, home, s.dim)
+    a.top_hits.push(HitBox { rect: home, hit: .Home })
+    let parts: Vec<Crumb> = if ui.page {
+        let place = if a.query.is_empty() { page_list()[a.page.at].1.clone() } else { "Search" };
+        [Crumb { label: "Settings", path: "" }, Crumb { label: place, path: "" }]
+    } else {
+        crumbs(a.tabs[a.current].path)
+    }
+    let arrow = ui.px(16)
+    let pad = ui.px(7)
+    let widths: Vec<i32> = []
+    let total: i32 = 0
+    for i in 0..parts.len() {
+        let w = text_width(v.dc, if i + 1 == parts.len() { ui.bold } else { ui.font }, parts[i].label) + pad * 2 + ui.px(2)
+        widths.push(w)
+        total += w + arrow
+    }
+    // The folder you're in matters most, so long paths lose their first parts.
+    let first: u64 = 0
+    let x = home.right
+    while total > area.right - x && first + 1 < parts.len() {
+        total -= widths[first] + arrow
+        first += 1
+    }
+    for i in first..parts.len() {
+        v.glyph(ui.tiny_glyphs, 0xE76C, Rect { left: x, right: x + arrow, ..area }, s.faint)
+        x += arrow
+        let last = i + 1 == parts.len()
+        let r = Rect { left: x, right: smaller(x + widths[i], area.right), ..area }
+        if !ui.page { a.paint_state(v, r, ui.round(6), Hit.Crumb(i), false, s) }
+        v.text(if last { ui.bold } else { ui.font }, parts[i].label, r.inset(pad, 0), if last { s.text } else { s.dim }, 0)
+        // Settings' name goes nowhere, so a click on it opens the address box, like the space beside it.
+        if !ui.page { a.top_hits.push(HitBox { rect: r, hit: .Crumb(i) }) }
+        x = r.right
+    }
+}
+
+fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    a.tool_hits.clear()
+    if !ui.prefs.on(P_TOOLBAR) { return }
+    let row = Rect { left: area.left + ui.px(8), top: area.top + ui.px(7), right: area.right - ui.px(8), bottom: area.bottom - ui.px(6) }
+    let new = Rect { right: row.left + ui.px(88), ..row }
+    a.tool(v, new, CMD_NEW, 0xE710, "New", true, false, s)
+    let x = new.right + ui.px(6)
+    v.fill(Rect { left: x, top: row.top + ui.px(6), right: x + 1, bottom: row.bottom - ui.px(6) }, s.line)
+    x += ui.px(7)
+    let any = a.selected > 0
+    let buttons: Vec<(i32, u16, bool)> = [
+        (CMD_CUT, 0xE8C6, any), (CMD_COPY, 0xE8C8, any), (CMD_PASTE, 0xE77F, a.can_paste), (CMD_RENAME, 0xE8AC, a.selected == 1)
+        (CMD_DELETE, 0xE74D, any), (CMD_PROPERTIES, 0xE946, true), (CMD_MENU, 0xE712, true)
+    ]
+    for b in buttons {
+        let r = Rect { left: x, right: x + ui.px(34), ..row }
+        a.tool(v, r, b.0, b.1, "", b.2, false, s)
+        x += ui.px(36)
+    }
+    let pane = Rect { left: row.right - ui.px(34), ..row }
+    if pane.left >= x { a.tool(v, pane, CMD_PREVIEW, 0xE90D, "", true, ui.prefs.on(P_PREVIEW), s) }
+    let sort = Rect { left: pane.left - ui.px(94), right: pane.left - ui.px(4), ..row }
+    if sort.left > x { a.tool(v, sort, CMD_SORT, 0xE8CB, "Sort", true, false, s) }
+}
+
+/// One toolbar button. With a label, it also gets the little arrow of a menu.
+fn App.tool(mut a: App, v: Canvas, r: Rect, command: i32, glyph: u16, label: str, enabled: bool, on: bool, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    let hit = Hit.Tool(command)
+    if enabled {
+        a.paint_state(v, r, ui.round(7), hit, on, s)
+        a.tool_hits.push(HitBox { rect: r, hit })
+    }
+    let ink = if !enabled { s.faint } else if on { s.icon } else { s.text }
+    if label.is_empty() {
+        v.glyph(ui.glyphs, glyph, r, ink)
+        return
+    }
+    v.glyph(ui.glyphs, glyph, Rect { left: r.left + ui.px(6), right: r.left + ui.px(30), ..r }, s.icon)
+    v.text(ui.font, label, Rect { left: r.left + ui.px(34), ..r }, ink, 0)
+    v.glyph(ui.tiny_glyphs, 0xE70D, Rect { left: r.right - ui.px(22), right: r.right - ui.px(6), ..r }, s.dim)
+}
+
+fn App.paint_side(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    a.side_hits.clear()
+    if l.side.is_empty() { return }
+    let here = a.tabs[a.current].path.clone()
+    let left = ui.px(8)
+    let right = l.side.right - ui.px(8)
+    let y = l.side.top + ui.px(2) - a.side_scroll
+    let section: u64 = 0
+    for i in 0..a.places.len() {
+        let of = section_of(a.places[i].kind)
+        if of != section {
+            section = of
+            let labels: Vec<str> = ["", "Pinned", "Drives", "Cloud"]
+            let r = Rect { left, top: y + ui.px(6), right, bottom: y + ui.px(34) }
+            let shut = (a.closed_sections >> of) & 1 == 1
+            a.paint_state(v, r, ui.round(7), Hit.Section(of), false, s)
+            v.text(ui.small, labels[of], Rect { left: r.left + ui.px(10), ..r }, s.dim, 0)
+            v.glyph(ui.tiny_glyphs, if shut { 0xE76C } else { 0xE70D }, Rect { left: r.right - ui.px(26), right: r.right - ui.px(6), ..r }, s.dim)
+            a.side_hits.push(HitBox { rect: r, hit: .Section(of) })
+            y += ui.px(36)
+        }
+        if (a.closed_sections >> of) & 1 == 1 { continue }
+        let p: view Place = a.places[i]
+        let h = if p.used > 0 { ui.px(42) } else { ui.px(34) }
+        let r = Rect { left, top: y, right, bottom: y + h - ui.px(2) }
+        a.paint_row_state(v, r, Hit.Place(i), std.text.eq_ignore_ascii_case(p.path, here), false, s)
+        let line = Rect { bottom: r.top + ui.px(32), ..r }
+        v.glyph(ui.glyphs, p.glyph, Rect { left: r.left + ui.px(6), right: r.left + ui.px(32), ..line }, s.icon)
+        let label = Rect { left: r.left + ui.px(38), right: r.right - ui.px(8), ..line }
+        if !p.detail.is_empty() {
+            let w = text_width(v.dc, ui.small, p.detail) + ui.px(2)
+            v.text(ui.small, p.detail, Rect { left: label.right - w, ..label }, s.dim, DT_RIGHT)
+            label.right -= w + ui.px(6)
+        }
+        if p.used > 0 {
+            let bar = Rect { left: label.left, top: r.top + ui.px(31), right: r.right - ui.px(10), bottom: r.top + ui.px(34) }
+            v.shape(bar, ui.round(2), s.active, 0)
+            // A drive that's nearly full says so in red, whatever the accent.
+            let ink = if p.used >= 920 { if ui.dark { 0xFFFF_6369 } else { 0xFFC6_282F } } else { s.accent }
+            v.shape(Rect { right: bar.left + larger(bar.width() * p.used.to_i32() / 1000, ui.px(3)), ..bar }, ui.round(2), ink, 0)
+        }
+        v.text(ui.font, p.label, label, s.text, 0)
+        a.side_hits.push(HitBox { rect: r, hit: .Place(i) })
+        y += h
+    }
+    a.side_height = y + a.side_scroll - l.side.top + ui.px(8)
+    // Whatever scrolled down this far is covered up again.
+    v.clear(l.foot, s.base)
+    v.fill(Rect { left: left + ui.px(6), top: l.foot.top, right: right - ui.px(6), bottom: l.foot.top + 1 }, s.line)
+    let fixed: Vec<(Hit, u16, str)> = [(Hit.Bin, 0xE74D, "Recycle Bin"), (Hit.Settings, 0xE713, "Settings")]
+    y = l.foot.top + ui.px(7)
+    for f in fixed {
+        if f.0 == .Bin && !ui.prefs.on(P_BIN) { continue }
+        let r = Rect { left, top: y, right, bottom: y + ui.px(32) }
+        let open = f.0 == .Settings && ui.page
+        a.paint_row_state(v, r, f.0, open, false, s)
+        v.glyph(ui.glyphs, f.1, Rect { left: r.left + ui.px(6), right: r.left + ui.px(32), ..r }, if open { s.icon } else { s.dim })
+        v.text(ui.font, f.2, Rect { left: r.left + ui.px(38), ..r }, s.text, 0)
+        a.side_hits.push(HitBox { rect: r, hit: f.0 })
+        y += ui.px(34)
+    }
+}
+
+fn App.paint_preview(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    if area.is_empty() { return }
+    let ui = a.ui
+    let p: view Preview = a.preview
+    v.fill(Rect { right: area.left + 1, ..area }, s.line)
+    let r = area.inset(ui.px(18), ui.px(16))
+    if p.title.is_empty() {
+        let spot = r.middle(r.width(), ui.px(100))
+        v.glyph(ui.huge_glyphs, if a.selected > 1 { 0xE8B3 } else { 0xE90D }, Rect { bottom: spot.top + ui.px(56), ..spot }, s.faint)
+        let message = if a.selected > 1 { "${format_count(a.selected)} items selected" } else { "Select an item to preview" }
+        v.text(ui.font, message, Rect { top: spot.bottom - ui.px(34), ..spot }, s.dim, DT_CENTER)
+        return
+    }
+    let facts: Vec<(str, str)> = if ui.prefs.on(P_FACTS) { [("Type", p.kind.clone()), ("Size", p.size.clone()), ("Modified", p.when.clone())] } else { [] }
+    // The words need this much, and the picture or text gets the rest.
+    let need = ui.px(68 + 25 * facts.len().to_i32())
+    let most = if p.text.is_empty() { ui.px(230) } else { r.height() }
+    let box = Rect { bottom: r.top + larger(smaller(r.height() - need, most), 0), ..r }
+    if p.bitmap != 0 && box.height() > ui.px(40) {
+        let w = box.width()
+        let h = p.height * w / larger(p.width, 1)
+        if h > box.height() {
+            h = box.height()
+            w = p.width * h / larger(p.height, 1)
+        }
+        // Small icons look better sharp than stretched.
+        if w > p.width {
+            w = p.width
+            h = p.height
+        }
+        v.picture(p.bitmap, p.width, p.height, box.middle(w, h))
+    } else if !p.text.is_empty() {
+        v.shape(box, ui.round(8), s.field, s.field_edge)
+        let inner = box.inset(ui.px(10), ui.px(8))
+        if ui.prefs.on(P_LINE_NUMBERS) {
+            v.words_numbered(ui.mono, p.text, inner, s.dim, s.faint, ui.prefs.on(P_WRAP))
+        } else {
+            v.words_plain(ui.mono, p.text, inner, s.dim, ui.prefs.on(P_WRAP))
+        }
+    }
+    let empty = p.bitmap == 0 && p.text.is_empty() && !ui.prefs.on(P_PICTURES_SHOWN)
+    let y = if empty { r.top } else { box.bottom + ui.px(12) }
+    v.lines(ui.bold, p.title, Rect { top: y, bottom: y + ui.px(42), ..r }, s.text, 0)
+    y += ui.px(50)
+    for f in facts {
+        if f.1.is_empty() { continue }
+        let line = Rect { top: y, bottom: y + ui.px(24), ..r }
+        v.text(ui.small, f.0, line, s.dim, 0)
+        v.text(ui.small, f.1, Rect { left: line.left + ui.px(70), ..line }, s.text, DT_RIGHT)
+        y += ui.px(25)
+    }
+}
+
+fn App.paint_status(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    if !ui.prefs.on(P_STATUS) { return }
+    v.fill(Rect { left: area.left + 1, right: area.right - 1, bottom: area.top + 1, ..area }, s.line)
+    let left = if a.loading && a.listing.path != a.tabs[a.current].path {
+        "Opening…"
+    } else if a.listing.error != 0 {
+        error_text(a.listing.error)
+    } else {
+        let shown = a.listing.order.len()
+        if a.query.is_empty() { plural(shown, "item", "items") } else { "${plural(shown, "match", "matches")} for “${a.query}”" }
+    }
+    v.text(ui.small, left, area.inset(ui.px(14), 0), s.dim, 0)
+    if a.selected > 0 {
+        let size = if a.selected_bytes > 0 { ", ${ui.size(a.selected_bytes)}" } else { "" }
+        v.text(ui.small, "${format_count(a.selected)} selected$size", area.inset(ui.px(14), 0), s.text, DT_RIGHT)
+    }
+}

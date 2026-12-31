@@ -1,0 +1,202 @@
+/// The file list's own look. Windows' list control still does the scrolling, selecting and keyboard
+/// work; it hands over each row, heading and column title to be drawn here.
+namespace bloodyfiles
+
+/// Sizes stop this far from the list's right edge, clear of a selected row's rounded end.
+const LAST_GAP: i32 = 12
+
+/// Fills the whole list with the card's colour, and says so when there's nothing in it.
+fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
+    // Now and then the list updates one row straight on the screen, not through its buffer. Rows
+    // clear their own space, so filling the rest would only wipe the others.
+    if Win.window_of_dc(dc) != 0 { return }
+    let ui = ui_of(h)
+    let s = skin_of(ui)
+    let all = client(ui.list)
+    if all.is_empty() { return }
+    // One pixel, stretched: a full-size picture would cost megabytes on a big window.
+    let dot = Rect { right: 1, bottom: 1 }
+    let v = Canvas.open(dc, dot, ui.theme)
+    v.clear(dot, s.card)
+    let _ = Win.set_stretch_mode(dc, 3)
+    let _ = Win.stretch_blt(dc, 0, 0, all.right, all.bottom, v.dc, 0, 0, 1, 1, 0x00CC_0020)
+    v.discard()
+    let message = std.hot.try_with_box<App, str>(state_of(h), { a =>
+        if a.loading || a.listing.order.len() > 0 { return "" }
+        if !a.query.is_empty() { return "Nothing here matches “${a.query}”" }
+        if a.listing.error != 0 { "Can't show this folder" } else { "This folder is empty" }
+    }) ?? ""
+    if message.is_empty() { return }
+    let spot = all.middle(all.width(), ui.px(110))
+    let w = Canvas.open(dc, spot, ui.theme)
+    w.clear(spot, s.card)
+    w.glyph(ui.huge_glyphs, 0xE8B7, Rect { bottom: spot.top + ui.px(60), ..spot }, s.faint)
+    w.text(ui.font, message, Rect { top: spot.bottom - ui.px(36), ..spot }, s.dim, DT_CENTER)
+    w.close()
+}
+
+fn draw_row(h: u64, d: NmCustomDraw) needs { Win, Gfx, std.Unsafe } {
+    let ui = ui_of(h)
+    let row = d.item
+    // Messages first: the state can't be taken while the list might call back.
+    let whole = Rect {}
+    let name = Rect { left: 2 }
+    if Win.send_rect(ui.list, LVM_GETITEMRECT, row, mut whole) == 0 { return }
+    let _ = Win.send_rect(ui.list, LVM_GETITEMRECT, row, mut name)
+    let date = Rect { top: 1 }
+    let kind = Rect { top: 2 }
+    let size = Rect { top: 3 }
+    let _ = Win.send_rect(ui.list, LVM_GETSUBITEMRECT, row, mut date)
+    let _ = Win.send_rect(ui.list, LVM_GETSUBITEMRECT, row, mut kind)
+    let _ = Win.send_rect(ui.list, LVM_GETSUBITEMRECT, row, mut size)
+    let state = Win.send_message(ui.list, LVM_GETITEMSTATE, row, 3)
+    let area = Rect { left: 0, right: client(ui.list).right, ..whole }
+    if area.is_empty() { return }
+    let now: u64 = 0
+    Win.system_time_as_file_time(mut now)
+    let .Some(a) = take(h) else { return }
+    let s = skin_of(ui)
+    let v = Canvas.open(d.hdc, area, ui.theme)
+    v.clear(area, s.card)
+    let pill = Rect { left: ui.px(5), top: area.top + 1, right: area.right - 1, bottom: area.bottom - 1 }
+    if ui.prefs.on(P_LINES) { v.fill(Rect { left: pill.left, top: area.bottom - 1, ..area }, s.line) }
+    let focused = (state & 1) != 0
+    if a.listing.heading_at(row) is .Some(g) {
+        a.draw_heading(v, pill, a.listing.groups[g], focused, s)
+    } else if a.listing.entry_at(row) is .Some(e) {
+        let entry = a.listing.entries[e]
+        let selected = (state & 2) != 0
+        if ui.prefs.on(P_STRIPES) && row % 2 == 1 { v.shape(pill, ui.round(6), s.stripe, 0) }
+        if a.drop == Drop.Row(row) {
+            v.shape(pill, ui.round(6), s.select, s.accent)
+        } else if selected {
+            v.shape(pill, ui.round(6), s.select, if focused { s.active_edge } else { 0 })
+        } else if row.to_i64() == ui.hot_row {
+            v.shape(pill, ui.round(6), s.hover, 0)
+        }
+        let title = a.listing.name(e)
+        let key = kind_key(title, entry.is_dir())
+        learn_kind(mut a, key)
+        let label = ""
+        let icon: i32 = 0
+        if a.kinds.get_view(key) is .Some(k) {
+            label = k.label.clone()
+            icon = k.icon
+        }
+        if a.icons.lookup(title) is .Some(own) { icon = own }
+        let hidden = (entry.attrs & ATTR_HIDDEN) != 0
+        let left = whole.left + ui.px(12)
+        v.icon(ui, icon, Rect { left, right: left + ui.px(20), ..area })
+        v.text(ui.font, ui.shown_name(title, entry.is_dir()), Rect { left: left + ui.px(28), right: name.right - ui.px(6), ..area }, if hidden { s.dim } else { s.text }, 0)
+        let pad = ui.px(8)
+        v.text(ui.font, ui.when(now, entry.mtime), Rect { top: area.top, bottom: area.bottom, ..date.inset(pad, 0) }, s.dim, 0)
+        v.text(ui.font, label, Rect { top: area.top, bottom: area.bottom, ..kind.inset(pad, 0) }, s.dim, 0)
+        if !entry.is_dir() {
+            v.text(ui.font, ui.size(entry.size), Rect { left: size.left + pad, right: size.right - ui.px(LAST_GAP), ..area }, s.dim, DT_RIGHT)
+        }
+    }
+    v.close()
+    put(h, move a)
+}
+
+fn App.draw_heading(a: App, v: Canvas, r: Rect, g: Group, focused: bool, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    if focused { v.shape(r, ui.round(6), 0, s.line) }
+    v.glyph(ui.tiny_glyphs, if g.open { 0xE70D } else { 0xE76C }, Rect { left: r.left + ui.px(4), right: r.left + ui.px(24), ..r }, s.dim)
+    let label = group_label(g.label)
+    let count = format_count(g.count)
+    let x = r.left + ui.px(28)
+    let w = text_width(v.dc, ui.bold, label) + ui.px(3)
+    v.text(ui.bold, label, Rect { left: x, right: x + w, ..r }, s.text, 0)
+    x += w + ui.px(8)
+    w = text_width(v.dc, ui.small, count) + ui.px(3)
+    v.text(ui.small, count, Rect { left: x, right: x + w, ..r }, s.accent, 0)
+    x += w + ui.px(10)
+    let middle = (r.top + r.bottom) / 2
+    v.fill(Rect { left: x, top: middle, right: r.right - ui.px(8), bottom: middle + 1 }, s.line)
+}
+
+/// A column title. `d.item` is the column, and one past the last means the space beside them.
+fn draw_title(h: u64, d: NmCustomDraw, r: Rect, column: u64) needs { Win, Gfx, std.Unsafe } {
+    if r.is_empty() { return }
+    let ui = ui_of(h)
+    let (key, desc) = std.hot.try_with_box<App, (SortKey, bool)>(state_of(h), { a => (a.tabs[a.current].key, a.tabs[a.current].desc) }) ?? (.Name, false)
+    let s = skin_of(ui)
+    let v = Canvas.open(d.hdc, r, ui.theme)
+    v.clear(r, s.card)
+    v.fill(Rect { top: r.bottom - 1, ..r }, s.line)
+    if column < 4 {
+        let labels: Vec<str> = ["Name", "Date modified", "Type", "Size"]
+        let sorted = key.to_column() == column
+        let ink = if sorted { s.text } else { s.dim }
+        let inner = r.inset(ui.px(8), 0)
+        if column == 0 { inner.left += ui.px(4) }
+        if column == 3 { inner.right = r.right - ui.px(LAST_GAP) }
+        if sorted {
+            // The arrow sits beside the words, on whichever side has room.
+            let w = text_width(v.dc, ui.small, labels[column]) + ui.px(8)
+            let at = if column == 3 { inner.right - w - ui.px(12) } else { inner.left + w }
+            v.glyph(ui.tiny_glyphs, if desc { 0xE70D } else { 0xE70E }, Rect { left: at, right: smaller(at + ui.px(14), inner.right), ..r }, s.accent)
+        }
+        v.text(ui.small, labels[column], inner, ink, if column == 3 { DT_RIGHT } else { 0 })
+        if column < 3 { v.fill(Rect { left: r.right - 1, top: r.top + ui.px(8), right: r.right, bottom: r.bottom - ui.px(8) }, s.line) }
+    }
+    v.close()
+}
+
+pub fn SortKey.to_column(k: SortKey) -> u64 {
+    match k {
+        .Name => 0
+        .Date => 1
+        .Type => 2
+        .Size => 3
+    }
+}
+
+/// One of Windows' own file icons, at this monitor's size.
+fn Canvas.icon(v: Canvas, ui: Ui, index: i32, r: Rect) needs { Win, Gfx, std.Unsafe } {
+    let w: i32 = 16
+    let t: i32 = 16
+    let _ = Win.image_list_size(ui.icons, mut w, mut t)
+    let from = ui.icons
+    // ILD_TRANSPARENT and ILD_PRESERVEALPHA, plus ILD_SCALE for the large ones.
+    let style: u32 = 0x1001
+    if ui.big_icons != 0 {
+        from = ui.big_icons
+        style = 0x3001
+        w = ui.px(16)
+        t = w
+    }
+    // Drawn on its own empty canvas first. Windows would replace what's behind it, glass and all.
+    let spot = Rect { right: w, bottom: t }
+    let own = Canvas.open(v.dc, spot, ui.theme)
+    let _ = Win.image_list_draw(from, index, own.dc, 0, 0, w, t, std.u32.MAX, std.u32.MAX, style)
+    v.lay(own, r.middle(w, t))
+    own.discard()
+}
+
+/// The first day of the week in this country, from 0 for Monday to 6 for Sunday.
+fn week_start() -> u64 needs { Win } {
+    let buf: Vec<u16> = [0, 0, 0, 0]
+    // LOCALE_IFIRSTDAYOFWEEK
+    let _ = Win.get_locale_info(0, 0x100C, mut buf, 4)
+    if buf[0] >= '0' && buf[0] <= '6' { (buf[0] - '0').to_u64() } else { 0 }
+}
+
+/// When today, yesterday, this week and so on began, newest first, as UTC FILETIMEs.
+fn date_bounds() -> Vec<u64> needs { Win } {
+    let now: u64 = 0
+    Win.system_time_as_file_time(mut now)
+    let utc = SystemTime {}
+    let there = SystemTime {}
+    let local: u64 = 0
+    let _ = Win.file_time_ref_to_system_time(mut now, mut utc)
+    if Win.to_local_time(0, utc, mut there) == 0 || Win.system_time_to_file_time(there, mut local) == 0 { return [] }
+    let out: Vec<u64> = []
+    // Both have lost their milliseconds in the same way, so compare them rounded to a minute.
+    let minute: u64 = 600_000_000
+    for b in local_bounds(local, week_start()) {
+        if local >= now { out.push(b - (local - now + minute / 2) / minute * minute) } else { out.push(b + (now - local + minute / 2) / minute * minute) }
+    }
+    out
+}

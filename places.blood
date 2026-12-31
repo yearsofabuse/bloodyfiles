@@ -1,0 +1,100 @@
+/// The sidebar's folders and drives, and where the settings file is.
+namespace bloodyfiles
+
+const HOME_FOLDER: Guid = Guid { a: 0x5E6C858F, b: 0x0E22, c: 0x4760, d: [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73] }
+const DESKTOP_FOLDER: Guid = Guid { a: 0xB4BFCC3A, b: 0xDB2C, c: 0x424C, d: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41] }
+const DOWNLOADS_FOLDER: Guid = Guid { a: 0x374DE290, b: 0x123F, c: 0x4565, d: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B] }
+const DOCUMENTS_FOLDER: Guid = Guid { a: 0xFDD39AD0, b: 0x238F, c: 0x46AF, d: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7] }
+const PICTURES_FOLDER: Guid = Guid { a: 0x33E28130, b: 0x4E1E, c: 0x4676, d: [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB] }
+const MUSIC_FOLDER: Guid = Guid { a: 0x4BD8D571, b: 0x6D19, c: 0x48D3, d: [0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43] }
+const VIDEOS_FOLDER: Guid = Guid { a: 0x18989B1D, b: 0x99B5, c: 0x455B, d: [0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC] }
+const ONEDRIVE_FOLDER: Guid = Guid { a: 0xA52BBA46, b: 0xE9E1, c: 0x435F, d: [0xB3, 0xD9, 0x28, 0xDA, 0xA6, 0x48, 0xC0, 0xF6] }
+const LOCAL_APP_DATA: Guid = Guid { a: 0xF1B32785, b: 0x6FBA, c: 0x4FCF, d: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91] }
+
+pub fn home_folder() -> str needs { Win, std.Unsafe } { known_folder(HOME_FOLDER) ?? "C:\\" }
+
+pub fn load_places(pins: Vec<str>, prefs: Prefs) -> Vec<Place> needs { Win, std.Unsafe } {
+    let out: Vec<Place> = []
+    let folders: Vec<(Guid, str, u16, u64)> = [
+        (DESKTOP_FOLDER, "Desktop", 0xE7F4, P_DESKTOP), (DOWNLOADS_FOLDER, "Downloads", 0xE896, P_DOWNLOADS), (DOCUMENTS_FOLDER, "Documents", 0xE8A5, P_DOCUMENTS)
+        (PICTURES_FOLDER, "Pictures", 0xE8B9, P_PICTURES), (MUSIC_FOLDER, "Music", 0xE8D6, P_MUSIC), (VIDEOS_FOLDER, "Videos", 0xE714, P_VIDEOS)
+    ]
+    if prefs.on(P_HOME) { out.push(Place { kind: .Home, label: "Home", path: home_folder(), glyph: 0xE80F, detail: "", used: 0 }) }
+    for f in folders {
+        if !prefs.on(f.3) { continue }
+        if known_folder(f.0) is .Some(path) {
+            out.push(Place { kind: .Folder, label: f.1.clone(), path: path.clone(), glyph: f.2, detail: "", used: 0 })
+        }
+    }
+    for p in pins {
+        out.push(Place { kind: .Pin, label: leaf_name(p), path: p.clone(), glyph: 0xE718, detail: "", used: 0 })
+    }
+    if prefs.on(P_DRIVES) {
+        let mask = Win.get_logical_drives()
+        for i in 0..26u32 {
+            if (mask & (1u32 << i)) != 0 { out.push(drive_place(i, prefs)) }
+        }
+    }
+    if prefs.on(P_CLOUD) {
+        if known_folder(ONEDRIVE_FOLDER) is .Some(path) {
+            out.push(Place { kind: .Cloud, label: "OneDrive", path, glyph: 0xE753, detail: "", used: 0 })
+        }
+    }
+    out
+}
+
+fn drive_place(index: u32, prefs: Prefs) -> Place needs { Win } {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let letter = sub(letters, index.to_u64(), index.to_u64() + 1)
+    let root = "$letter:\\"
+    let kind = Win.get_drive_type(wide(root))
+    let label = match kind {
+        2 => "USB drive"
+        4 => "Network drive"
+        5 => "Disc drive"
+        _ => "Local disk"
+    }
+    let detail = ""
+    let used: u32 = 0
+    // Asking a network or disc drive could hang the window, so only local disks say more.
+    if kind == 2 || kind == 3 {
+        let name: Vec<u16> = Vec.filled(261, 0)
+        if Win.get_volume_information(wide(root), mut name, 261, 0, 0, 0, 0, 0) != 0 {
+            let given = from_wide(name)
+            if !given.is_empty() { label = move given }
+        }
+        let avail: u64 = 0
+        let total: u64 = 0
+        let free: u64 = 0
+        if Win.get_disk_free_space(wide(root), mut avail, mut total, mut free) != 0 && total > 0 {
+            // Exact bytes would never fit here.
+            if prefs.on(P_FREE_SPACE) { detail = "${format_size(avail, if prefs.get(P_UNITS) == 1 { 1 } else { 0 })} free" }
+            if prefs.on(P_SPACE_BARS) { used = larger((1000 - avail / (total / 1000 + 1)).to_i32(), 1).to_u32() }
+        }
+    }
+    Place { kind: .Drive, label: "$label ($letter:)", path: move root, glyph: if kind == 2 { 0xE88E } else { 0xEDA2 }, detail: move detail, used }
+}
+
+fn settings_dir() -> Option<str> needs { Win, std.Unsafe } {
+    // A settings file beside the program is used instead, so it can live on a USB stick.
+    let beside = parent_path(exe_path()) ?? ""
+    if path_attributes(join_path(beside, "settings.txt")).is_some() { return .Some(move beside) }
+    let .Some(base) = known_folder(LOCAL_APP_DATA) else { return .None }
+    .Some(join_path(base, "bloodyfiles"))
+}
+
+/// Where the settings are kept.
+pub fn settings_file() -> str needs { Win, std.Unsafe } { join_path(settings_dir() ?? "C:\\", "settings.txt") }
+
+pub fn load_settings() -> Settings needs { Win, std.Unsafe, std.sys.Fs } {
+    if settings_dir().is_none() { return Settings.new() }
+    Settings.decode(std.sys.Fs.read_text(settings_file()) ?? "")
+}
+
+pub fn save_settings(s: Settings) needs { Win, std.Unsafe, std.sys.Fs } {
+    let .Some(dir) = settings_dir() else { return }
+    let _ = Win.create_directory(wide_path(dir), 0)
+    let body = s.encode()
+    // Settings are a convenience: a full or read-only disk shouldn't stop the window closing.
+    let _ = try std.sys.Fs.write_atomic(settings_file(), std.bytes.of_str(body))
+}

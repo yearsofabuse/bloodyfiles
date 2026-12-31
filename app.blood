@@ -1,0 +1,2414 @@
+/// What bloodyfiles does: window messages, navigation, selection, clipboard, menus and keys.
+///
+/// The state sits in one `std.hot` box whose handle is on the window. A handler takes it out,
+/// changes it and puts it back BEFORE any call that can send the window another message
+/// (`SendMessage`, `SetWindowPos`, `SetFocus`, menus, message boxes), since a nested handler
+/// would find the box empty.
+namespace bloodyfiles
+
+pub shareable extern service Procs {
+    @c_symbol("bf_wnd_proc")
+    fn wnd_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    @c_symbol("bf_list_proc")
+    fn list_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+const GWLP_USERDATA: i32 = -21
+const GWLP_WNDPROC: i32 = -4
+const GWLP_PARENT: i32 = -8
+
+const TIMER_REFRESH: u64 = 1
+const TIMER_STATUS: u64 = 2
+const TIMER_SLOW: u64 = 3
+const TIMER_PLACES: u64 = 4
+const TIMER_PREVIEW: u64 = 5
+/// Once a minute while the window is in front, so "5 min ago" stays true.
+const TIMER_MINUTE: u64 = 6
+/// Keeps the memory shown in About true.
+const TIMER_ABOUT: u64 = 7
+
+const LVM_SETIMAGELIST: u32 = 0x1003
+const LVM_GETNEXTITEM: u32 = 0x100C
+const LVM_ENSUREVISIBLE: u32 = 0x1013
+const LVM_GETITEMRECT: u32 = 0x100E
+const LVM_HITTEST: u32 = 0x1012
+const LVM_REDRAWITEMS: u32 = 0x1015
+const LVM_GETEDITCONTROL: u32 = 0x1018
+const LVM_GETCOLUMNWIDTH: u32 = 0x101D
+const LVM_SETCOLUMNWIDTH: u32 = 0x101E
+const LVM_SETITEMSTATE: u32 = 0x102B
+const LVM_GETITEMSTATE: u32 = 0x102C
+const LVM_GETSUBITEMRECT: u32 = 0x1038
+const LVM_SETITEMCOUNT: u32 = 0x102F
+const LVM_EDITLABEL: u32 = 0x1076
+
+const CMD_OPEN: i32 = 1
+const CMD_OPEN_TAB: i32 = 2
+const CMD_TERMINAL: i32 = 3
+const CMD_CUT: i32 = 4
+const CMD_COPY: i32 = 5
+const CMD_PASTE: i32 = 6
+const CMD_COPY_PATH: i32 = 7
+const CMD_RENAME: i32 = 8
+const CMD_DELETE: i32 = 9
+const CMD_PIN: i32 = 10
+const CMD_UNPIN: i32 = 11
+const CMD_PROPERTIES: i32 = 12
+const CMD_MORE: i32 = 13
+const CMD_NEW_FOLDER: i32 = 14
+const CMD_REFRESH: i32 = 15
+const CMD_HIDDEN: i32 = 16
+const CMD_NEW: i32 = 17
+const CMD_NEW_FILE: i32 = 18
+const CMD_SORT: i32 = 19
+const CMD_PREVIEW: i32 = 20
+const CMD_MENU: i32 = 21
+const CMD_GROUPS: i32 = 22
+const CMD_ASCENDING: i32 = 24
+const CMD_DESCENDING: i32 = 25
+/// Then Date, Type and Size.
+const CMD_SORT_NAME: i32 = 30
+/// The date, type and size columns.
+const CMD_COLUMN: i32 = 50
+
+fn state_of(h: u64) -> u64 needs { Win } { Win.get_window_long(h, GWLP_USERDATA).to_u64() }
+
+fn ui_of(h: u64) -> Ui needs { Win } {
+    std.hot.try_with_box<App, Ui>(state_of(h), { a => a.ui }) ?? Ui {}
+}
+
+fn take(h: u64) -> Option<App> needs { Win } { std.hot.try_box_take<App>(state_of(h)) }
+
+fn put(h: u64, move a: App) needs { Win } { let _ = std.hot.try_box_put<App>(state_of(h), move a) }
+
+fn current_path(h: u64) -> str needs { Win } {
+    std.hot.try_with_box<App, str>(state_of(h), { a => a.tabs[a.current].path.clone() }) ?? ""
+}
+
+fn client(h: u64) -> Rect needs { Win } {
+    let r = Rect {}
+    let _ = Win.get_client_rect(h, mut r)
+    r
+}
+
+fn redraw(h: u64) needs { Win } { let _ = Win.invalidate_all(h, 0, 0) }
+
+fn key_down(k: i32) -> bool needs { Win } { Win.get_key_state(k) < 0 }
+
+fn low(l: i64) -> i32 { (l & 0xFFFF).to_i16().to_i32() }
+fn high(l: i64) -> i32 { ((l >> 16) & 0xFFFF).to_i16().to_i32() }
+
+// ---------------------------------------------------------------------------------------------
+// Reading folders
+// ---------------------------------------------------------------------------------------------
+
+/// Starts reading the current tab's folder on another thread.
+fn start_read(h: u64, mut a: App) needs { Win, Threads } {
+    a.read_id += 1
+    a.loading = true
+    a.refresh_due = false
+    if a.ui.page {
+        a.loading = false
+        a.listing = Listing.empty()
+        if a.watch != 0 { let _ = Win.find_close_change(a.watch) }
+        a.watch = 0
+        return
+    }
+    let tab: view Tab = a.tabs[a.current]
+    // Network drives and USB sticks aren't watched. The reader rules out USB disks as well.
+    let local = tab.path.len() >= 3 && tab.path.byte(1) == ':' && Win.get_drive_type(wide(sub(tab.path, 0, 3))) == 3
+    let job = std.hot.box_new_shared<ListJob>(ListJob {
+        hwnd: h, id: a.read_id, path: tab.path.clone(), rules: a.rules(), query: a.query.clone(), bounds: a.bounds()
+        watch: local && a.ui.prefs.on(P_WATCH) && (a.watch == 0 || a.listing.path != tab.path)
+    })
+    start_thread(Threads.list_thread(), job)
+}
+
+/// Where the date groups start, or nothing when dates aren't grouped.
+fn App.bounds(a: App) -> Vec<u64> needs { Win } { if a.ui.prefs.on(P_GROUPS) { date_bounds() } else { [] } }
+
+/// What the current tab shows, and in what order.
+fn App.rules(a: App) -> Rules {
+    let p = a.ui.prefs
+    let tab: view Tab = a.tabs[a.current]
+    Rules { key: tab.key, desc: tab.desc, hidden: p.on(P_HIDDEN), system: p.on(P_SYSTEM), hide_dots: p.on(P_HIDE_DOTS), mixed: !p.on(P_FOLDERS_FIRST) }
+}
+
+/// Closes the groups that were closed before.
+fn App.fold_groups(mut a: App) {
+    for i in 0..a.listing.groups.len() {
+        a.listing.groups[i].open = (a.closed_groups >> a.listing.groups[i].label) & 1 == 0
+    }
+}
+
+/// How to sort a folder: the way it was last sorted, or the way Settings says.
+fn App.sort_for(a: App, path: str) -> (SortKey, bool) {
+    let p = a.ui.prefs
+    let usual = (key_at(p.get(P_SORT)), p.on(P_SORT_DOWN))
+    if p.on(P_SAME_SORT) { return usual }
+    for s in a.sorts { if std.text.eq_ignore_ascii_case(s.path, path) { return (s.key, s.desc) } }
+    if p.on(P_DOWNLOADS_NEW) && !a.downloads.is_empty() && std.text.eq_ignore_ascii_case(path, a.downloads) { return (.Date, true) }
+    usual
+}
+
+@derive(Copy, Eq)
+enum Go { New, Back, Forward }
+
+/// Shows `path` in the current tab, and selects `select` once it's read.
+fn go(h: u64, path: str, select: str, how: Go) needs { Win, Threads } {
+    let .Some(a) = take(h) else { return }
+    let i = a.current
+    let old = a.tabs[i].path.clone()
+    if how == .New && old != path {
+        a.tabs[i].back.push(move old)
+        a.tabs[i].forward.clear()
+    }
+    a.tabs[i].path = path.clone()
+    show_tab(h, move a, select)
+}
+
+/// Puts the state back and refreshes everything that depends on the tab shown.
+fn show_tab(h: u64, move a: App, select: str) needs { Win, Threads } {
+    let path = a.tabs[a.current].path.clone()
+    a.ui.page = path == PAGE
+    a.page.sliding = false
+    a.grab = -1
+    let ui = a.ui
+    let (key, desc) = a.sort_for(path)
+    a.tabs[a.current].key = key
+    a.tabs[a.current].desc = desc
+    a.query = ""
+    a.address_open = false
+    a.select_next.clear()
+    if !select.is_empty() { a.select_next.push(select.clone()) }
+    a.rename_next = false
+    let about = a.page.at == PAGE_ABOUT
+    let title = "${if ui.page || !ui.prefs.on(P_TITLE_PATH) { tab_title(path) } else { path.clone() }} - bloodyfiles"
+    start_read(h, mut a)
+    put(h, move a)
+    let _ = Win.show_window(ui.address, 0)
+    let _ = Win.set_window_text(ui.search, wide(""))
+    let _ = Win.set_window_text(h, wide(title))
+    if ui.page {
+        let _ = Win.send_message(ui.list, LVM_SETITEMCOUNT, 0, 0)
+        let _ = Win.show_window(ui.list, 0)
+        let _ = Win.set_focus(h)
+        if about { update_about(h) }
+    } else {
+        // Coming from Settings, the list has to be shown again. Things may have moved meanwhile.
+        place_children(h)
+        let _ = Win.show_window(ui.list, 8)
+        let _ = Win.set_timer(h, TIMER_SLOW, 350, 0)
+        let _ = Win.set_focus(ui.list)
+        show_sort(ui, key, desc)
+    }
+    redraw(h)
+}
+
+/// Gives the keyboard to the files, or to the Settings page.
+fn focus_files(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    let _ = Win.set_focus(if ui.page { h } else { ui.list })
+}
+
+fn go_back(h: u64, how: Go) needs { Win, Threads } {
+    let .Some(a) = take(h) else { return }
+    let i = a.current
+    let here = a.tabs[i].path.clone()
+    let next = if how == .Back { try a.tabs[i].back.pop() } else { try a.tabs[i].forward.pop() }
+    let .Ok(path) = next else {
+        put(h, move a)
+        return
+    }
+    if how == .Back { a.tabs[i].forward.push(here.clone()) } else { a.tabs[i].back.push(here.clone()) }
+    a.tabs[i].path = path.clone()
+    // Going back to a parent selects the folder you came from.
+    let from = if (parent_path(here) ?? "") == path { leaf_name(here) } else { "" }
+    show_tab(h, move a, from)
+}
+
+fn go_up(h: u64) needs { Win, Threads } {
+    let here = current_path(h)
+    if parent_path(here) is .Some(up) { go(h, up, leaf_name(here), .New) }
+}
+
+fn refresh(h: u64) needs { Win, Threads } {
+    let ui = ui_of(h)
+    if ui.page { return }
+    if Win.send_message(ui.list, LVM_GETEDITCONTROL, 0, 0) != 0 {
+        // Someone is typing a new name. Try again when they're done.
+        let _ = Win.set_timer(h, TIMER_REFRESH, 700, 0)
+        return
+    }
+    let .Some(a) = take(h) else { return }
+    start_read(h, mut a)
+    put(h, move a)
+}
+
+fn on_listed(h: u64, answer: u64) needs { Win, Gfx, std.Unsafe } {
+    let .Some(done) = std.hot.try_box_into_inner<ListDone>(answer) else { return }
+    let ui = ui_of(h)
+    let rows = selected_rows(h)
+    let focus = Win.send_message(ui.list, LVM_GETNEXTITEM, std.u64.MAX, 1)
+    let editing = Win.send_message(ui.list, LVM_GETEDITCONTROL, 0, 0) != 0
+    let .Some(a) = take(h) else { return }
+    if done.id != a.read_id {
+        put(h, move a)
+        return
+    }
+    let same = done.listing.path == a.listing.path
+    if same && editing {
+        // New rows would close the box someone is typing a new name in. Read again afterwards.
+        a.loading = false
+        put(h, move a)
+        let _ = Win.set_timer(h, TIMER_REFRESH, 700, 0)
+        return
+    }
+    let names = std.mem.take(mut a.select_next)
+    let asked = names.len() > 0
+    if same && !asked {
+        for r in rows {
+            if a.listing.entry_at(r) is .Some(e) { names.push(a.listing.name(e)) }
+        }
+    }
+    let focus_name = ""
+    if same && !asked && focus >= 0 {
+        if a.listing.entry_at(focus.to_u64()) is .Some(e) { focus_name = a.listing.name(e) }
+    }
+    if !same {
+        a.icons.clear()
+        a.icons_asked.clear()
+    }
+    if a.watch != 0 && (!same || done.listing.error != 0) {
+        let _ = Win.find_close_change(a.watch)
+        a.watch = 0
+    }
+    if a.watch == 0 && done.watch && done.listing.error == 0 { a.watch = watch_folder(done.listing.path) }
+    a.read_ms = done.ms
+    a.loading = false
+    let rules = a.rules()
+    let stale = rules != done.rules || a.query != done.query || a.ui.prefs.on(P_GROUPS) != done.grouped
+    let was = a.listing.entries.len()
+    a.listing = std.mem.replace(mut done.listing, Listing.empty())
+    if stale {
+        let fold = fold_units(a.listing.names)
+        a.listing.arrange(fold, rules, fold_text(a.query), a.bounds())
+    }
+    a.fold_groups()
+    let picked = a.listing.rows_of(names)
+    let focus_row = if focus_name.is_empty() { Option<u64>.None } else { a.listing.row_of(focus_name) }
+    let count = a.listing.rows()
+    let first = a.listing.first_file()
+    let shrank = was > 5000 && count * 2 < was
+    let rename = a.rename_next && picked.len() == 1
+    a.rename_next = false
+    put(h, move a)
+    let _ = Win.kill_timer(h, TIMER_SLOW)
+    show_rows(ui, count, same)
+    select_rows(h, picked)
+    if asked && picked.len() > 0 {
+        focus_on(ui.list, picked[0])
+    } else if focus_row is .Some(r) {
+        set_state(ui.list, r.to_i64(), 1, 1)
+    } else if !same && count > 0 {
+        set_state(ui.list, first, 1, 1)
+    }
+    if rename { edit_name(ui, picked[0]) }
+    update_status(h)
+    // Leaving a huge folder gives its memory back to Windows straight away.
+    if shrank { let _ = std.mem.trim_heap() }
+}
+
+/// Tells the list how many rows there are now, and redraws it.
+fn show_rows(ui: Ui, count: u64, keep_scroll: bool) needs { Win, std.Unsafe } {
+    set_state(ui.list, -1, 0, 3)
+    let _ = Win.send_message(ui.list, LVM_SETITEMCOUNT, count, if keep_scroll { 2 } else { 0 })
+    if !keep_scroll && count > 0 { let _ = Win.send_message(ui.list, LVM_ENSUREVISIBLE, 0, 0) }
+    // The scroll bar may have come or gone.
+    place_list(ui.main)
+    redraw(ui.list)
+}
+
+/// After a sort, filter or hidden-files change: rebuilds the rows and keeps the selection.
+fn rearrange(h: u64) needs { Win, std.Unsafe } {
+    let ui = ui_of(h)
+    let rows = selected_rows(h)
+    let .Some(a) = take(h) else { return }
+    let entries: Vec<u64> = []
+    for r in rows {
+        if a.listing.entry_at(r) is .Some(e) { entries.push(e) }
+    }
+    let rules = a.rules()
+    let fold = fold_units(a.listing.names)
+    a.listing.arrange(fold, rules, fold_text(a.query), a.bounds())
+    a.fold_groups()
+    let picked: Vec<u64> = []
+    if entries.len() > 0 {
+        let wanted: Set<u64> = Set.new()
+        for e in entries { let _ = wanted.insert(e) }
+        for i in 0..a.listing.order.len() {
+            if wanted.contains(a.listing.order[i].to_u64()) {
+                if a.listing.row_showing(i) is .Some(r) { picked.push(r) }
+            }
+        }
+    }
+    let count = a.listing.rows()
+    put(h, move a)
+    show_rows(ui, count, false)
+    select_rows(h, picked)
+    if picked.len() > 0 { focus_on(ui.list, picked[0]) }
+    show_sort(ui, rules.key, rules.desc)
+    update_status(h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------------------------
+
+/// The selected rows, top to bottom. Headings don't count, though the list lets them be selected.
+fn selected_rows(h: u64) -> Vec<u64> needs { Win } {
+    let out: Vec<u64> = []
+    let list = ui_of(h).list
+    if list == 0 { return out }
+    let headings = heading_rows(h)
+    let next = Win.send_message(list, LVM_GETNEXTITEM, std.u64.MAX, 2)
+    // Windows answers 0 for a list that's gone, so only ever move forward.
+    while next >= 0 && (out.len() == 0 || next.to_u64() > out[out.len() - 1]) {
+        out.push(next.to_u64())
+        next = Win.send_message(list, LVM_GETNEXTITEM, next.to_u64(), 2)
+    }
+    if headings.len() == 0 { return out }
+    let files: Vec<u64> = []
+    let k: u64 = 0
+    for r in out {
+        while k < headings.len() && headings[k] < r { k += 1 }
+        if k >= headings.len() || headings[k] != r { files.push(r) }
+    }
+    files
+}
+
+fn heading_rows(h: u64) -> Vec<u64> needs { Win } {
+    std.hot.try_with_box<App, Vec<u64>>(state_of(h), { a => a.listing.heading_rows() }) ?? []
+}
+
+fn select_all(h: u64) needs { Win } {
+    let list = ui_of(h).list
+    set_state(list, -1, 2, 2)
+    for r in heading_rows(h) { set_state(list, r.to_i64(), 0, 2) }
+}
+
+fn set_state(list: u64, row: i64, state: u32, mask: u32) needs { Win } {
+    let item = LvItemW { state, state_mask: mask, text: std.ffi.MutPtr.null<u16>() }
+    let _ = Win.send_lv_item(list, LVM_SETITEMSTATE, row.to_u64(), item)
+}
+
+/// Selects `rows`, given from top to bottom. Each takes a message, so when that's most of them,
+/// everything is selected at once and the others are taken out.
+fn select_rows(h: u64, rows: Vec<u64>) needs { Win } {
+    let list = ui_of(h).list
+    let all = std.hot.try_with_box<App, u64>(state_of(h), { a => a.listing.rows() }) ?? 0
+    if rows.len() * 2 <= all {
+        for r in rows { set_state(list, r.to_i64(), 2, 2) }
+        return
+    }
+    set_state(list, -1, 2, 2)
+    let k: u64 = 0
+    for r in 0..all {
+        if k < rows.len() && rows[k] == r { k += 1 } else { set_state(list, r.to_i64(), 0, 2) }
+    }
+}
+
+fn focus_on(list: u64, row: u64) needs { Win } {
+    set_state(list, row.to_i64(), 1, 1)
+    // The row Shift+click extends from.
+    let _ = Win.send_message(list, 0x1043, 0, row.to_i64())
+    let _ = Win.send_message(list, LVM_ENSUREVISIBLE, row, 0)
+}
+
+/// Full paths of the selected files, and whether the first is a folder.
+fn selected_paths(h: u64) -> (Vec<str>, bool) needs { Win } {
+    let rows = selected_rows(h)
+    let out: Vec<str> = []
+    let folder = false
+    let .Some(a) = take(h) else { return (move out, false) }
+    for r in rows {
+        let .Some(e) = a.listing.entry_at(r) else { continue }
+        if out.len() == 0 { folder = a.listing.entries[e].is_dir() }
+        out.push(join_path(a.listing.path, a.listing.name(e)))
+    }
+    put(h, move a);
+    (move out, folder)
+}
+
+fn update_status(h: u64) needs { Win } {
+    let rows = selected_rows(h)
+    let can_paste = Win.is_clipboard_format(15) != 0
+    let .Some(a) = take(h) else { return }
+    let bytes: u64 = 0
+    for r in rows {
+        if a.listing.entry_at(r) is .Some(e) { bytes += a.listing.entries[e].size }
+    }
+    a.selected = rows.len()
+    a.selected_bytes = bytes
+    a.can_paste = can_paste
+    let only = if rows.len() == 1 { a.listing.entry_at(rows[0]) } else { Option<u64>.None }
+    a.start_preview(only)
+    let wait = a.ui.prefs.on(P_PREVIEW) && only.is_some() && a.preview.bitmap == 0 && a.preview.text.is_empty()
+    let l = a.layout()
+    put(h, move a)
+    if wait { let _ = Win.set_timer(h, TIMER_PREVIEW, 140, 0) }
+    for r in [l.status, l.tools, l.preview] { let _ = Win.invalidate(h, r, 0) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------------------------
+
+/// Opens a tab, and selects `select` in it. With `front` it's shown right away.
+fn open_tab(h: u64, path: str, select: str, front: bool) needs { Win, Threads } {
+    let .Some(a) = take(h) else { return }
+    let at = if a.ui.prefs.get(P_TAB_PLACE) == 1 { a.tabs.len() } else { a.current + 1 }
+    let _ = try a.tabs.insert(at, a_tab(path))
+    if !front {
+        put(h, move a)
+        redraw(h)
+        return
+    }
+    a.current = at
+    show_tab(h, move a, select)
+}
+
+fn a_tab(path: str) -> Tab { Tab { path: path.clone(), back: [], forward: [], key: .Name, desc: false } }
+
+/// The + button and Ctrl+T.
+fn new_tab(h: u64) needs { Win, Threads, std.Unsafe } {
+    let here = current_path(h)
+    open_tab(h, if here == PAGE || pref(h, P_NEW_TAB) == 1 { home_folder() } else { here }, "", true)
+}
+
+/// Opens a folder in a new tab, in front or behind as Settings says.
+fn open_beside(h: u64, path: str) needs { Win, Threads } { open_tab(h, path, "", pref(h, P_TAB_FRONT) == 1) }
+
+/// Ctrl+Shift+T
+fn reopen_tab(h: u64) needs { Win, Threads } {
+    let path = std.hot.try_with_box_mut<App, str>(state_of(h), { a =>
+        match try a.closed_tabs.pop() {
+            .Ok(last) => last
+            .Err(_) => ""
+        }
+    }) ?? ""
+    if !path.is_empty() { open_tab(h, path, "", true) }
+}
+
+fn switch_tab(h: u64, i: u64) needs { Win, Threads } {
+    let .Some(a) = take(h) else { return }
+    if i >= a.tabs.len() || i == a.current {
+        put(h, move a)
+        return
+    }
+    a.current = i
+    show_tab(h, move a, "")
+}
+
+fn close_tab(h: u64, i: u64) needs { Win, Threads, std.Unsafe } {
+    let home = home_folder()
+    let .Some(a) = take(h) else { return }
+    if i >= a.tabs.len() {
+        put(h, move a)
+        return
+    }
+    let path = a.tabs[i].path.clone()
+    if a.tabs.len() == 1 {
+        let fresh = path == home && a.tabs[0].back.len() == 0
+        if a.ui.prefs.get(P_LAST_TAB) == 0 || fresh {
+            put(h, move a)
+            let _ = Win.post_message(h, 0x10, 0, 0)
+            return
+        }
+        a.tabs[0] = a_tab(home)
+        show_tab(h, move a, "")
+        return
+    }
+    if path != PAGE {
+        if a.closed_tabs.len() >= 20 { let _ = try a.closed_tabs.remove(0) }
+        a.closed_tabs.push(move path)
+    }
+    let _ = try a.tabs.remove(i)
+    if i != a.current {
+        if i < a.current { a.current -= 1 }
+        put(h, move a)
+        redraw(h)
+        return
+    }
+    if a.current >= a.tabs.len() { a.current = a.tabs.len() - 1 }
+    show_tab(h, move a, "")
+}
+
+fn next_tab(h: u64, back: bool) needs { Win, Threads } {
+    let (i, n) = std.hot.try_with_box<App, (u64, u64)>(state_of(h), { a => (a.current, a.tabs.len()) }) ?? (0, 1)
+    if n > 1 { switch_tab(h, if back { (i + n - 1) % n } else { (i + 1) % n }) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------------------------
+
+/// Hands a job to a helper process. The helper says when it's done, for folders we can't watch.
+fn start_job(h: u64, job: Job) needs { Win, std.sys.Fs } {
+    let name = "bloodyfiles-${Win.get_current_process_id()}-${Win.get_tick_count()}.job"
+    let file = join_path(clean_path(temp_dir()) ?? "C:\\", name)
+    let wrote = try std.sys.write_text(file, job.encode())
+    if wrote.is_err() {
+        warn(h, "Couldn't write to the temporary folder, so nothing was done.")
+        return
+    }
+    let exe = exe_path()
+    let cmd = wide("\"$exe\" --job \"$file\" $h")
+    let pi = ProcessInfo {}
+    let si = StartupInfoW { cb: std.mem.size_of<StartupInfoW>().to_u32() }
+    if Win.create_process(0, mut cmd, 0, 0, 0, 0, 0, wide(parent_path(exe) ?? "C:\\"), si, mut pi) == 0 {
+        let why = error_text(Win.get_last_error())
+        let _ = try std.sys.Fs.remove(file)
+        warn(h, "Windows couldn't start the helper. $why")
+        return
+    }
+    let _ = Win.allow_set_foreground(pi.pid)
+    let _ = Win.close_handle(pi.thread)
+    let _ = Win.close_handle(pi.process)
+}
+
+fn warn(h: u64, message: str) needs { Win } {
+    let _ = Win.message_box(h, wide(message), wide("bloodyfiles"), 0x30)
+}
+
+/// Asks a yes-or-no question.
+fn confirm(h: u64, question: str) -> bool needs { Win } { Win.message_box(h, wide(question), wide("bloodyfiles"), 0x24) == 6 }
+
+fn open_selected(h: u64) needs { Win, Threads, std.sys.Fs } {
+    let (paths, folder) = selected_paths(h)
+    if paths.len() == 0 { return }
+    if folder && paths.len() == 1 {
+        go(h, paths[0], "", .New)
+        return
+    }
+    if paths.len() > 15 {
+        warn(h, "Select 15 files or fewer to open them together.")
+        return
+    }
+    start_job(h, Job { verb: "open", arg: "", paths: move paths })
+}
+
+fn delete_selected(h: u64, for_good: bool) needs { Win, std.sys.Fs } {
+    let forever = for_good
+    let (paths, _) = selected_paths(h)
+    if paths.len() == 0 { return }
+    if pref(h, P_DELETE) == 1 { forever = true }
+    // Windows itself asks before deleting for good.
+    if !forever && pref(h, P_ASK_DELETE) == 1 {
+        let what = if paths.len() == 1 { "“${leaf_name(paths[0])}”" } else { "these ${format_count(paths.len())} items" }
+        if !confirm(h, "Move $what to the Recycle Bin?") { return }
+    }
+    start_job(h, Job { verb: if forever { "delete" } else { "recycle" }, arg: "", paths: move paths })
+}
+
+/// Puts files on the clipboard the way File Explorer does, so the two can paste each other's.
+fn copy_files(h: u64, cut: bool) needs { Win, std.Unsafe } {
+    let (paths, _) = selected_paths(h)
+    if paths.len() == 0 { return }
+    // DROPFILES: a 20 byte header, then each path with its NUL, then one more NUL.
+    let units: Vec<u16> = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    for p in paths {
+        for u in wide(p) { units.push(u) }
+    }
+    units.push(0)
+    let effect: Vec<u16> = [if cut { 2 } else { 5 }, 0]
+    if Win.open_clipboard(h) == 0 { return }
+    let _ = Win.empty_clipboard()
+    set_clipboard(15, units)
+    set_clipboard(Win.register_clipboard_format(wide("Preferred DropEffect")), effect)
+    let _ = Win.close_clipboard()
+}
+
+fn copy_text(h: u64, s: str) needs { Win, std.Unsafe } {
+    if Win.open_clipboard(h) == 0 { return }
+    let _ = Win.empty_clipboard()
+    set_clipboard(13, wide(s))
+    let _ = Win.close_clipboard()
+}
+
+fn set_clipboard(format: u32, units: Vec<u16>) needs { Win, std.Unsafe } {
+    let mem = Win.global_alloc(2, units.len() * 2)
+    if mem == 0 { return }
+    let p = Win.global_lock(mem)
+    for i in 0..units.len() { p.write_at(i, units[i]) }
+    let _ = Win.global_unlock(mem)
+    let _ = Win.set_clipboard_data(format, mem)
+}
+
+fn paste_files(h: u64) needs { Win, std.Unsafe, std.sys.Fs } {
+    if Win.is_clipboard_format(15) == 0 || Win.open_clipboard(h) == 0 { return }
+    let paths = files_in(Win.get_clipboard_data(15))
+    let moving = false
+    let effect = Win.get_clipboard_data(Win.register_clipboard_format(wide("Preferred DropEffect")))
+    if effect != 0 {
+        moving = (Win.global_lock(effect).read() & 2) != 0
+        let _ = Win.global_unlock(effect)
+    }
+    let _ = Win.close_clipboard()
+    if paths.len() == 0 { return }
+    let dest = current_path(h)
+    // Cutting and pasting in the same folder changes nothing.
+    if moving && (parent_path(paths[0]) ?? "") == dest { return }
+    start_job(h, Job { verb: if moving { "paste-move" } else { "copy" }, arg: move dest, paths: move paths })
+}
+
+fn new_folder(h: u64) needs { Win, Threads } {
+    if on_page(h) { return }
+    let dir = current_path(h)
+    let name = "New folder"
+    let n: u64 = 1
+    while path_attributes(join_path(dir, name)).is_some() && n < 1000 {
+        n += 1
+        name = "New folder ($n)"
+    }
+    if Win.create_directory(wide_path(join_path(dir, name)), 0) == 0 {
+        warn(h, "Couldn't make a folder here. ${error_text(Win.get_last_error())}")
+        return
+    }
+    let .Some(a) = take(h) else { return }
+    a.select_next = [move name]
+    a.rename_next = a.ui.prefs.on(P_NAME_NEW)
+    start_read(h, mut a)
+    put(h, move a)
+}
+
+fn new_file(h: u64) needs { Win, Threads } {
+    let dir = current_path(h)
+    let name = "New text file.txt"
+    let n: u64 = 1
+    while path_attributes(join_path(dir, name)).is_some() && n < 1000 {
+        n += 1
+        name = "New text file ($n).txt"
+    }
+    // GENERIC_WRITE and CREATE_NEW, which never replaces a file.
+    let file = Win.create_file(wide_path(join_path(dir, name)), 0x4000_0000, 0, 0, 1, 0x80, 0)
+    if file == std.u64.MAX {
+        warn(h, "Couldn't make a file here. ${error_text(Win.get_last_error())}")
+        return
+    }
+    let _ = Win.close_handle(file)
+    let .Some(a) = take(h) else { return }
+    a.select_next = [move name]
+    a.rename_next = a.ui.prefs.on(P_NAME_NEW)
+    start_read(h, mut a)
+    put(h, move a)
+}
+
+fn begin_rename(h: u64) needs { Win, Gfx } {
+    let ui = ui_of(h)
+    let row = Win.send_message(ui.list, LVM_GETNEXTITEM, std.u64.MAX, 1)
+    if row >= 0 { edit_name(ui, row.to_u64()) }
+}
+
+/// Opens the box for a new name. Windows refuses unless the list has the keyboard.
+fn edit_name(ui: Ui, row: u64) needs { Win, Gfx } {
+    let _ = Win.set_focus(ui.list)
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(ui.main), { a =>
+        a.may_rename = true
+        true
+    })
+    let edit = Win.send_message(ui.list, LVM_EDITLABEL, row, 0).to_u64()
+    if edit != 0 { solid(edit, true) }
+}
+
+/// Selects the name without its extension, as the list has just opened its edit box.
+fn select_stem(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    let edit = Win.send_message(ui.list, LVM_GETEDITCONTROL, 0, 0).to_u64()
+    if edit == 0 { return }
+    let name = std.utf16.utf8_to_utf16(window_text(edit))
+    let row = Win.send_message(ui.list, LVM_GETNEXTITEM, std.u64.MAX, 1)
+    let folder = std.hot.try_with_box<App, bool>(state_of(h), { a =>
+        if row < 0 { return false }
+        match a.listing.entry_at(row.to_u64()) {
+            .Some(e) => a.listing.entries[e].is_dir()
+            .None => false
+        }
+    }) ?? false
+    let dot = ext_start(name, 0, name.len())
+    let end = if folder || dot == name.len() { name.len() } else { dot - 1 }
+    let _ = Win.send_message(edit, 0xB1, 0, end.to_i64())
+}
+
+fn finish_rename(h: u64, text: std.ffi.MutPtr<u16>) needs { Win, Threads, std.Unsafe } {
+    let .Some(a) = take(h) else { return }
+    let from = std.mem.take(mut a.renaming)
+    put(h, move a)
+    if text.is_null() || from.is_empty() { return }
+    let name = read_wide_at(text.raw())
+    if name == leaf_name(from) { return }
+    if name_problem(name) is .Some(why) {
+        warn(h, why)
+        return
+    }
+    if extension_of(name) != extension_of(leaf_name(from)) && pref(h, P_ASK_EXTENSION) == 1 && !is_folder(from) {
+        if !confirm(h, "Change the file's extension? It may stop opening with the right program.") { return }
+    }
+    let to = join_path(parent_path(from) ?? "", name)
+    if Win.move_file(wide_path(from), wide_path(to), 0) == 0 {
+        warn(h, "Couldn't rename it. ${error_text(Win.get_last_error())}")
+        return
+    }
+    let .Some(b) = take(h) else { return }
+    b.select_next = [move name]
+    start_read(h, mut b)
+    put(h, move b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Address bar and filter
+// ---------------------------------------------------------------------------------------------
+
+fn open_address(h: u64) needs { Win } {
+    let .Some(a) = take(h) else { return }
+    a.address_open = true
+    let ui = a.ui
+    let path = if ui.page { "" } else { a.tabs[a.current].path.clone() }
+    put(h, move a)
+    let _ = Win.set_window_text(ui.address, wide(path))
+    place_children(h)
+    let _ = Win.show_window(ui.address, 5)
+    let _ = Win.set_focus(ui.address)
+    let _ = Win.send_message(ui.address, 0xB1, 0, -1)
+    redraw(h)
+}
+
+fn close_address(h: u64) needs { Win } {
+    let was = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let open = a.address_open
+        a.address_open = false
+        open
+    }) ?? false
+    if !was { return }
+    let _ = Win.show_window(ui_of(h).address, 0)
+    redraw(h)
+}
+
+fn open_search(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    show_search(h, true)
+    let _ = Win.show_window(ui.search, 5)
+    let _ = Win.set_focus(ui.search)
+    let _ = Win.send_message(ui.search, 0xB1, 0, -1)
+}
+
+/// Notes whether the filter's text box is in use. When it isn't, the text is drawn instead.
+fn show_search(h: u64, open: bool) needs { Win } {
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.search_open = open
+        true
+    })
+    redraw(h)
+}
+
+fn go_to_typed(h: u64) needs { Win, Threads, std.sys.Fs } {
+    let ui = ui_of(h)
+    let typed = window_text(ui.address)
+    let buf: Vec<u16> = Vec.filled(32768, 0)
+    let _ = Win.expand_environment(wide(typed), mut buf, 32768)
+    let .Some(path) = clean_path(from_wide(buf)) else {
+        warn(h, "Type a full path, like C:\\Users.")
+        return
+    }
+    match path_attributes(path) {
+        .Some(at) => {
+            focus_files(h)
+            close_address(h)
+            if (at & ATTR_DIR) != 0 { go(h, path, "", .New) } else { start_job(h, Job { verb: "open", arg: "", paths: [move path] }) }
+        }
+        .None => warn(h, "Windows can't find $path.")
+    }
+}
+
+fn on_search(h: u64) needs { Win, std.Unsafe } {
+    let typed = window_text(ui_of(h).search)
+    let changed = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let differs = a.query != typed
+        if differs { a.query = typed.clone() }
+        differs
+    }) ?? false
+    if !changed { return }
+    if on_page(h) {
+        let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+            a.page.scroll = 0
+            a.page.focus = -1
+            true
+        })
+    } else {
+        rearrange(h)
+    }
+    redraw(h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------------------------
+
+/// Shows a menu at the pointer, or under a button, and answers what was picked. `on` get a tick.
+fn show_menu(h: u64, items: Vec<(i32, str)>, on: Vec<i32>, under: Hit) -> i32 needs { Win } {
+    let m = Win.create_popup_menu()
+    for i in items {
+        let ticked = on.contains(i.0)
+        let _ = Win.append_menu(m, if i.0 == 0 { 0x800 } else if ticked { 0x8 } else { 0 }, i.0.to_u64(), wide(i.1))
+    }
+    let p = Point {}
+    let _ = Win.get_cursor_pos(mut p)
+    let button = std.hot.try_with_box<App, Rect>(state_of(h), { a => a.box_of(under) }) ?? Rect {}
+    if !button.is_empty() {
+        p = Point { x: button.left, y: button.bottom + 3 }
+        let _ = Win.client_to_screen(h, mut p)
+    }
+    let _ = Win.set_foreground_window(h)
+    let picked = Win.track_popup_menu(m, 0x102, p.x, p.y, h, 0)
+    let _ = Win.destroy_menu(m)
+    picked
+}
+
+fn new_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let picked = show_menu(h, [(CMD_NEW_FOLDER, "&Folder\tCtrl+Shift+N"), (CMD_NEW_FILE, "&Text file")], [], .Tool(CMD_NEW))
+    run_command(h, picked)
+}
+
+fn sort_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let (key, desc, groups) = std.hot.try_with_box<App, (SortKey, bool, bool)>(state_of(h), { a =>
+        (a.tabs[a.current].key, a.tabs[a.current].desc, a.ui.prefs.on(P_GROUPS))
+    }) ?? (.Name, false, false)
+    let items: Vec<(i32, str)> = [
+        (CMD_SORT_NAME, "&Name"), (CMD_SORT_NAME + 1, "&Date modified"), (CMD_SORT_NAME + 2, "&Type"), (CMD_SORT_NAME + 3, "&Size"), (0, "")
+        (CMD_ASCENDING, "&Ascending"), (CMD_DESCENDING, "D&escending"), (0, ""), (CMD_GROUPS, "&Group by date when sorted by date")
+    ]
+    let on: Vec<i32> = [CMD_SORT_NAME + key.to_column().to_i32(), if desc { CMD_DESCENDING } else { CMD_ASCENDING }]
+    if groups { on.push(CMD_GROUPS) }
+    run_command(h, show_menu(h, items, on, .Tool(CMD_SORT)))
+}
+
+/// Right-clicking the column titles picks the columns.
+fn columns_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let items: Vec<(i32, str)> = [(CMD_COLUMN, "&Date modified"), (CMD_COLUMN + 1, "&Type"), (CMD_COLUMN + 2, "&Size")]
+    let on: Vec<i32> = []
+    for i in 0..3u64 { if pref(h, P_COL_DATE + i) == 1 { on.push(CMD_COLUMN + i.to_i32()) } }
+    run_command(h, show_menu(h, items, on, .None))
+}
+
+fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let (paths, folder) = selected_paths(h)
+    let items: Vec<(i32, str)> = []
+    let can_paste = Win.is_clipboard_format(15) != 0
+    if paths.len() == 0 {
+        let hidden = pref(h, P_HIDDEN) == 1
+        items.push((CMD_NEW_FOLDER, "&New folder\tCtrl+Shift+N"))
+        items.push((CMD_NEW_FILE, "New te&xt file"))
+        if can_paste { items.push((CMD_PASTE, "&Paste\tCtrl+V")) }
+        items.push((CMD_REFRESH, "R&efresh\tF5"))
+        items.push((CMD_HIDDEN, if hidden { "&Hide hidden files\tCtrl+H" } else { "Show &hidden files\tCtrl+H" }))
+        items.push((0, ""))
+        items.push((CMD_TERMINAL, "Open in &Terminal"))
+        items.push((CMD_COPY_PATH, "Copy folder p&ath"))
+    } else {
+        items.push((CMD_OPEN, "&Open\tEnter"))
+        if folder && paths.len() == 1 {
+            items.push((CMD_OPEN_TAB, "Open in new &tab"))
+            items.push((CMD_TERMINAL, "Open in Ter&minal"))
+            items.push((CMD_PIN, "P&in to sidebar"))
+        }
+        items.push((0, ""))
+        items.push((CMD_CUT, "Cu&t\tCtrl+X"))
+        items.push((CMD_COPY, "&Copy\tCtrl+C"))
+        items.push((CMD_COPY_PATH, "Copy p&ath\tCtrl+Shift+C"))
+        items.push((0, ""))
+        if paths.len() == 1 { items.push((CMD_RENAME, "&Rename\tF2")) }
+        items.push((CMD_DELETE, "&Delete\tDel"))
+    }
+    items.push((0, ""))
+    items.push((CMD_PROPERTIES, "P&roperties\tAlt+Enter"))
+    items.push((CMD_MORE, "More options…"))
+    run_command(h, show_menu(h, items, [], under))
+}
+
+fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    match id {
+        CMD_NEW => new_menu(h)
+        CMD_NEW_FILE => new_file(h)
+        CMD_SORT => sort_menu(h)
+        CMD_MENU => list_menu(h, .Tool(CMD_MENU))
+        CMD_GROUPS => flip(h, P_GROUPS)
+        CMD_COLUMN | 51 | 52 => flip(h, P_COL_DATE + (id - CMD_COLUMN).to_u64())
+        CMD_SORT_NAME | 31 | 32 | 33 => {
+            let (was, desc) = std.hot.try_with_box<App, (SortKey, bool)>(state_of(h), { a => (a.tabs[a.current].key, a.tabs[a.current].desc) }) ?? (.Name, false)
+            let key = key_at(id - CMD_SORT_NAME)
+            sort_by(h, key, if was == key { desc } else { biggest_first(key) })
+        }
+        CMD_ASCENDING | CMD_DESCENDING => {
+            let key = std.hot.try_with_box<App, SortKey>(state_of(h), { a => a.tabs[a.current].key }) ?? .Name
+            sort_by(h, key, id == CMD_DESCENDING)
+        }
+        CMD_PREVIEW => flip(h, P_PREVIEW)
+        CMD_OPEN => open_selected(h)
+        CMD_OPEN_TAB => {
+            let (paths, folder) = selected_paths(h)
+            if folder { open_beside(h, paths[0]) }
+        }
+        CMD_TERMINAL => {
+            let (paths, folder) = selected_paths(h)
+            let dir = if folder { paths[0].clone() } else { current_path(h) }
+            start_job(h, Job { verb: "terminal", arg: move dir, paths: [] })
+        }
+        CMD_CUT => copy_files(h, true)
+        CMD_COPY => copy_files(h, false)
+        CMD_PASTE => paste_files(h)
+        CMD_COPY_PATH => {
+            let (paths, _) = selected_paths(h)
+            copy_text(h, if paths.len() == 0 { current_path(h) } else { std.text.join(paths, "\r\n") })
+        }
+        CMD_RENAME => begin_rename(h)
+        CMD_DELETE => delete_selected(h, false)
+        CMD_PIN => {
+            let (paths, folder) = selected_paths(h)
+            if folder { set_pin(h, paths[0], true) }
+        }
+        CMD_PROPERTIES | CMD_MORE => {
+            let (paths, _) = selected_paths(h)
+            let verb = if id == CMD_MORE { "menu" } else { "properties" }
+            start_job(h, Job { verb: move verb, arg: "|${current_path(h)}", paths: move paths })
+        }
+        CMD_NEW_FOLDER => new_folder(h)
+        CMD_REFRESH => refresh(h)
+        CMD_HIDDEN => flip(h, P_HIDDEN)
+        _ => {}
+    }
+}
+
+/// Turns a switch the other way.
+fn flip(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } { set_pref(h, id, 1 - pref(h, id)) }
+
+fn place_menu(h: u64, i: u64) needs { Win, Threads, std.Unsafe, std.sys.Fs } {
+    let (path, pinned) = std.hot.try_with_box<App, (str, bool)>(state_of(h), { a =>
+        if i < a.places.len() { (a.places[i].path.clone(), a.places[i].kind == .Pin) } else { ("", false) }
+    }) ?? ("", false)
+    if path.is_empty() { return }
+    let items: Vec<(i32, str)> = [(CMD_OPEN, "&Open"), (CMD_OPEN_TAB, "Open in new &tab"), (CMD_TERMINAL, "Open in Ter&minal")]
+    if pinned { items.push((CMD_UNPIN, "&Unpin")) }
+    items.push((CMD_PROPERTIES, "P&roperties"))
+    match show_menu(h, items, [], .None) {
+        CMD_OPEN => go(h, path, "", .New)
+        CMD_OPEN_TAB => open_beside(h, path)
+        CMD_TERMINAL => start_job(h, Job { verb: "terminal", arg: move path, paths: [] })
+        CMD_UNPIN => set_pin(h, path, false)
+        CMD_PROPERTIES => start_job(h, Job { verb: "properties", arg: "", paths: [move path] })
+        _ => {}
+    }
+}
+
+fn set_pin(h: u64, path: str, pinned: bool) needs { Win, std.Unsafe, std.sys.Fs } {
+    let saved = load_settings()
+    let keep: Vec<str> = []
+    for p in saved.pins {
+        if p != path { keep.push(p.clone()) }
+    }
+    if pinned { keep.push(path.clone()) }
+    saved.pins = keep.clone()
+    save_settings(saved)
+    let .Some(a) = take(h) else { return }
+    a.pins = move keep
+    a.places = load_places(a.pins, a.ui.prefs)
+    put(h, move a)
+    redraw(h)
+}
+
+fn reload_places(h: u64) needs { Win, std.Unsafe } {
+    let .Some(a) = take(h) else { return }
+    a.places = load_places(a.pins, a.ui.prefs)
+    put(h, move a)
+    redraw(h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The list's questions
+// ---------------------------------------------------------------------------------------------
+
+/// The kind of file `name` is. Windows is asked once per extension.
+fn kind_key(name: str, dir: bool) -> str {
+    if dir { return "/" }
+    let units = std.utf16.utf8_to_utf16(name)
+    let at = ext_start(units, 0, units.len())
+    std.text.ascii_lower_str(std.utf16.utf16_to_utf8_lossy(units[at..units.len()]))
+}
+
+fn learn_kind(mut a: App, key: str) needs { Win } {
+    if a.kinds.contains(key) { return }
+    let info = ShFileInfoW {}
+    let dir = key == "/"
+    let sample = if dir { "folder" } else { "file.$key" }
+    // SYSICONINDEX, SMALLICON, TYPENAME, USEFILEATTRIBUTES: never touches the disk.
+    let _ = Win.sh_get_file_info(wide(sample), if dir { ATTR_DIR } else { 0x80 }, mut info, 696, 0x4411)
+    let own = key == "exe" || key == "lnk" || key == "ico" || key == "cur" || key == "ani" || key == "scr" || key == "url"
+    a.kinds.insert(key.clone(), Kind { icon: info.index, label: from_wide(info.kind), own_icon: own })
+}
+
+fn on_display(h: u64, l: i64) needs { Win, std.Unsafe } {
+    let item = std.ffi.Ptr.from_raw<NmDispInfo>(l.to_u64()).read().item
+    let .Some(a) = take(h) else { return }
+    let row = if item.item < 0 { std.u64.MAX } else { item.item.to_u64() }
+    // Rows are drawn in rows.blood. This text is for tooltips and screen readers.
+    if a.listing.heading_at(row) is .Some(g) {
+        if (item.mask & 1) != 0 && !item.text.is_null() && item.text_max > 0 && item.sub_item == 0 {
+            put_text(item, std.utf16.utf8_to_utf16(group_label(a.listing.groups[g].label)))
+        }
+    } else if a.listing.entry_at(row) is .Some(e) {
+        let entry = a.listing.entries[e]
+        if (item.mask & 1) != 0 && !item.text.is_null() && item.text_max > 0 {
+            let units: Vec<u16> = match item.sub_item {
+                0 => a.listing.name_units(e)
+                1 => std.utf16.utf8_to_utf16(format_time(entry.mtime, a.ui.prefs.get(P_DATES) == 2))
+                2 => {
+                    let key = kind_key(a.listing.name(e), entry.is_dir())
+                    learn_kind(mut a, key)
+                    match a.kinds.get_view(key) {
+                        .Some(k) => std.utf16.utf8_to_utf16(k.label)
+                        .None => []
+                    }
+                }
+                _ => if entry.is_dir() { [] } else { std.utf16.utf8_to_utf16(a.ui.size(entry.size)) }
+            }
+            put_text(item, units)
+        }
+    }
+    put(h, move a)
+}
+
+fn put_text(item: LvItemW, units: Vec<u16>) needs { std.Unsafe } {
+    let most = item.text_max.to_u64() - 1
+    let n = if units.len() < most { units.len() } else { most }
+    for i in 0..n { item.text.write_at(i, units[i]) }
+    item.text.write_at(n, 0)
+}
+
+/// The list is about to show these rows: fetch the icons of programs and shortcuts among them.
+fn on_rows_coming(h: u64, from: i32, to: i32) needs { Win, Threads } {
+    let .Some(a) = take(h) else { return }
+    let names: Vec<str> = []
+    if from >= 0 && to >= from && to - from < 400 {
+        for r in from.to_u64()..=to.to_u64() {
+            let .Some(e) = a.listing.entry_at(r) else { continue }
+            let entry = a.listing.entries[e]
+            let name = a.listing.name(e)
+            let key = kind_key(name, entry.is_dir())
+            learn_kind(mut a, key)
+            let own = match a.kinds.get_view(key) {
+                .Some(k) => k.own_icon
+                .None => false
+            }
+            // Folders with a custom icon are marked read-only or system.
+            let special = entry.is_dir() && (entry.attrs & 0x5) != 0
+            if (own || special) && !a.icons_asked.contains(name) {
+                let _ = a.icons_asked.insert(name.clone())
+                names.push(move name)
+            }
+        }
+    }
+    if names.len() > 0 {
+        let job = std.hot.box_new_shared<IconJob>(IconJob { hwnd: h, dir: a.listing.path.clone(), names: move names })
+        start_thread(Threads.icon_thread(), job)
+    }
+    put(h, move a)
+}
+
+fn on_icons(h: u64, answer: u64) needs { Win } {
+    let .Some(done) = std.hot.try_box_into_inner<IconsDone>(answer) else { return }
+    let .Some(a) = take(h) else { return }
+    let mine = done.dir == a.listing.path
+    if mine {
+        for i in done.icons { a.icons.insert(i.0.clone(), i.1) }
+    }
+    let list = a.ui.list
+    put(h, move a)
+    if mine { redraw(list) }
+}
+
+fn set_hot_row(h: u64, row: i64) needs { Win } {
+    let was = std.hot.try_with_box_mut<App, i64>(state_of(h), { a =>
+        let old = a.ui.hot_row
+        a.ui.hot_row = row
+        old
+    }) ?? row
+    if was == row { return }
+    let list = ui_of(h).list
+    // LVM_REDRAWITEMS
+    for r in [was, row] { if r >= 0 { let _ = Win.send_message(list, 0x1015, r.to_u64(), r) } }
+}
+
+fn on_notify(h: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let hdr = std.ffi.Ptr.from_raw<NmHdr>(l.to_u64()).read()
+    let code = hdr.code.to_i32()
+    if code == -177 {
+        on_display(h, l)
+        return 0
+    }
+    let ui = ui_of(h)
+    if hdr.from != ui.list { return 0 }
+    match code {
+        -113 => {
+            let c = std.ffi.Ptr.from_raw<NmCacheHint>(l.to_u64()).read()
+            on_rows_coming(h, c.from, c.to)
+            0
+        }
+        -101 | -115 => {
+            let _ = Win.set_timer(h, TIMER_STATUS, 30, 0)
+            0
+        }
+        // LVN_HOTTRACK: we colour the row under the mouse, as the theme's colour would clash.
+        -121 => {
+            set_hot_row(h, std.ffi.Ptr.from_raw<NmListView>(l.to_u64()).read().item.to_i64())
+            1
+        }
+        // NM_CUSTOMDRAW: first the whole list, then each row, which we draw completely.
+        -12 => {
+            let d = std.ffi.Ptr.from_raw<NmCustomDraw>(l.to_u64()).read()
+            if d.stage == 1 {
+                draw_list_back(h, d.hdc)
+                return 0x20
+            }
+            if d.stage != 0x10001 { return 0 }
+            draw_row(h, d)
+            4
+        }
+        // NM_CLICK on a heading opens or closes it.
+        -2 => {
+            let row = std.ffi.Ptr.from_raw<NmListView>(l.to_u64()).read().item
+            if row < 0 || toggle_group(h, row.to_u64()) { return 0 }
+            if ui.prefs.get(P_ONE_CLICK) == 1 && !key_down(0x10) && !key_down(0x11) { open_selected(h) }
+            0
+        }
+        // NM_DBLCLK beside the files.
+        -3 => {
+            let row = std.ffi.Ptr.from_raw<NmListView>(l.to_u64()).read().item
+            if row < 0 && ui.prefs.on(P_EMPTY_UP) { go_up(h) }
+            0
+        }
+        // LVN_BEGINDRAG and LVN_BEGINRDRAG
+        -109 | -111 => {
+            drag_out(h)
+            0
+        }
+        -108 => {
+            let n = std.ffi.Ptr.from_raw<NmListView>(l.to_u64()).read()
+            sort_by_column(h, n.sub_item)
+            0
+        }
+        // Type to find: answers the row whose name starts with what was typed.
+        -179 => {
+            let f = std.ffi.Ptr.from_raw<NmFindItem>(l.to_u64()).read()
+            if (f.info.flags & 0xA) == 0 { return -1 }
+            let prefix = fold_text(read_wide_at(f.info.text.raw()))
+            let .Some(a) = take(h) else { return -1 }
+            let fold = fold_units(a.listing.names)
+            let row = a.listing.find_prefix(fold, prefix, if f.start < 0 { 0 } else { f.start.to_u64() })
+            put(h, move a)
+            match row {
+                .Some(r) => r.to_i64()
+                .None => -1
+            }
+        }
+        -175 => {
+            let row = std.ffi.Ptr.from_raw<NmDispInfo>(l.to_u64()).read().item.item
+            let ok = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+                let asked = a.may_rename
+                a.may_rename = false
+                if row < 0 || (!asked && a.ui.prefs.get(P_ONE_CLICK) == 1) { return false }
+                let .Some(e) = a.listing.entry_at(row.to_u64()) else { return false }
+                a.renaming = join_path(a.listing.path, a.listing.name(e))
+                true
+            }) ?? false
+            let _ = Win.post_message(h, WM_STEM, 0, 0)
+            if ok { 0 } else { 1 }
+        }
+        -176 => {
+            finish_rename(h, std.ffi.Ptr.from_raw<NmDispInfo>(l.to_u64()).read().item.text)
+            0
+        }
+        // LVN_ITEMACTIVATE: a double-click. With one click to open, the first has done it.
+        -114 => {
+            if ui.prefs.get(P_ONE_CLICK) == 0 { open_selected(h) }
+            0
+        }
+        _ => 0
+    }
+}
+
+/// Opens or closes the heading on this row. `false` when it isn't one.
+fn toggle_group(h: u64, row: u64) -> bool needs { Win, std.Unsafe } {
+    let .Some(a) = take(h) else { return false }
+    let .Some(g) = a.listing.heading_at(row) else {
+        put(h, move a)
+        return false
+    }
+    a.closed_groups = a.closed_groups ^ (1u64 << a.listing.groups[g].label)
+    a.fold_groups()
+    let count = a.listing.rows()
+    let ui = a.ui
+    put(h, move a)
+    show_rows(ui, count, true)
+    set_state(ui.list, row.to_i64(), 1, 1)
+    update_status(h)
+    true
+}
+
+fn key_at(column: i32) -> SortKey {
+    match column {
+        0 => .Name
+        1 => .Date
+        2 => .Type
+        _ => .Size
+    }
+}
+
+fn sort_by_column(h: u64, column: i32) needs { Win, std.Unsafe, std.sys.Fs } {
+    let key = key_at(column)
+    let (was, desc) = std.hot.try_with_box<App, (SortKey, bool)>(state_of(h), { a => (a.tabs[a.current].key, a.tabs[a.current].desc) }) ?? (.Name, false)
+    sort_by(h, key, if was == key { !desc } else { biggest_first(key) })
+}
+
+/// Newest and biggest first is what people look for.
+fn biggest_first(key: SortKey) -> bool { key == .Date || key == .Size }
+
+fn sort_by(h: u64, key: SortKey, desc: bool) needs { Win, std.Unsafe, std.sys.Fs } {
+    let (path, same) = std.hot.try_with_box_mut<App, (str, bool)>(state_of(h), { a =>
+        let i = a.current
+        a.tabs[i].key = key
+        a.tabs[i].desc = desc
+        let everywhere = a.ui.prefs.on(P_SAME_SORT)
+        if everywhere {
+            a.ui.prefs.v[P_SORT] = key.to_column().to_i32()
+            a.ui.prefs.v[P_SORT_DOWN] = if desc { 1 } else { 0 }
+        }
+        (a.tabs[i].path.clone(), everywhere)
+    }) ?? ("", false)
+    rearrange(h)
+    if same {
+        save_prefs(h)
+        return
+    }
+    let s = load_settings()
+    s.remember_sort(path, key, desc)
+    save_settings(s)
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.sorts = s.sorts.clone()
+        true
+    })
+}
+
+/// Tells screen readers which column is sorted. The arrow itself is drawn in rows.blood.
+fn show_sort(ui: Ui, key: SortKey, desc: bool) needs { Win } {
+    let sorted: u64 = match key {
+        .Name => 0
+        .Date => 1
+        .Type => 2
+        .Size => 3
+    }
+    for i in 0..4u64 {
+        let arrow: i32 = if i != sorted { 0 } else if desc { 0x200 } else { 0x400 }
+        let align: i32 = if i == 3 { 1 } else { 0 }
+        let item = HdItemW {
+            mask: 4, cxy: 0, text: std.ffi.MutPtr.null<u16>(), bitmap: 0, text_max: 0, fmt: 0x4000 | align | arrow
+            lparam: 0, image: 0, order: 0, kind: 0, filter: 0, state: 0
+        }
+        let _ = Win.send_header_item(ui.header, 0x120C, i, item)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pointer and keyboard
+// ---------------------------------------------------------------------------------------------
+
+fn hit_at(h: u64, l: i64) -> Hit needs { Win } {
+    let x = low(l)
+    let y = high(l)
+    std.hot.try_with_box<App, Hit>(state_of(h), { a => a.hit_test(x, y) }) ?? .None
+}
+
+fn set_hot(h: u64, hit: Hit) needs { Win, std.Unsafe } {
+    let (was, now) = std.hot.try_with_box_mut<App, (Rect, Rect)>(state_of(h), { a =>
+        if a.hot == hit { return (Rect {}, Rect {}) }
+        let old = a.zone_of(a.hot)
+        a.hot = hit;
+        (old, a.zone_of(hit))
+    }) ?? (Rect {}, Rect {})
+    if !was.is_empty() { let _ = Win.invalidate(h, was, 0) }
+    if !now.is_empty() && now != was { let _ = Win.invalidate(h, now, 0) }
+    if was != now || hit != .None { move_tip(h) }
+}
+
+const MOST_TIP: u64 = 1024
+
+/// Points the tip at whatever the mouse is over. Windows shows it after a moment.
+fn move_tip(h: u64) needs { Win, std.Unsafe } {
+    let (area, text) = std.hot.try_with_box<App, (Rect, str)>(state_of(h), { a =>
+        (a.box_of(a.hot), if a.ui.prefs.on(P_TIPS) { a.tip_for(a.hot) } else { "" })
+    }) ?? (Rect {}, "")
+    let ui = ui_of(h)
+    let tips = ui.tips
+    if tips == 0 { return }
+    let to = std.ffi.MutPtr.from_raw<u16>(ui.tip_text)
+    let words = wide(text)
+    let n = if words.len() < MOST_TIP { words.len() } else { MOST_TIP }
+    for i in 0..n { to.write_at(i, words[i]) }
+    to.write_at(n - 1, 0)
+    // TTM_POP, TTM_UPDATETIPTEXTW and TTM_NEWTOOLRECTW
+    let _ = Win.send_message(tips, 0x41C, 0, 0)
+    let tool = ToolInfo { hwnd: h, area: if text.is_empty() { Rect {} } else { area }, text: std.ffi.Ptr.as_const(to) }
+    let _ = Win.send_tool(tips, 0x439, 0, tool)
+    let _ = Win.send_tool(tips, 0x434, 0, tool)
+}
+
+/// What a button does, for those that don't say so themselves.
+fn App.tip_for(a: App, hit: Hit) -> str {
+    match hit {
+        .SideToggle => if a.ui.prefs.on(P_SIDE) { "Hide the sidebar" } else { "Show the sidebar" }
+        .Back => "Back (Alt+Left)"
+        .Forward => "Forward (Alt+Right)"
+        .Up => "Up (Alt+Up)"
+        .Refresh => "Refresh (F5)"
+        .Home => "Home folder"
+        .NewTab => "New tab (Ctrl+T)"
+        .CloseTab(_) => "Close (Ctrl+W)"
+        .Tab(i) => if i < a.tabs.len() && a.tabs[i].path != PAGE { a.tabs[i].path.clone() } else { "" }
+        .ClearSearch => "Clear"
+        .Undo(_) => "Put it back"
+        .Swatch(i) => if i < ACCENTS { accent_at(i).0 } else { "Follow Windows' accent color" }
+        .Hue => "Any other color"
+        .Page(i) => if a.layout().column.width() < a.ui.px(100) { page_list()[i].1.clone() } else { "" }
+        .Tool(id) => match id {
+            CMD_CUT => "Cut (Ctrl+X)"
+            CMD_COPY => "Copy (Ctrl+C)"
+            CMD_PASTE => "Paste (Ctrl+V)"
+            CMD_RENAME => "Rename (F2)"
+            CMD_DELETE => "Delete (Del)"
+            CMD_PROPERTIES => "Properties (Alt+Enter)"
+            CMD_MENU => "More"
+            CMD_PREVIEW => "Preview pane (Alt+P)"
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+fn on_click(h: u64, hit: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    match hit {
+        .SideToggle => flip(h, P_SIDE)
+        .Home => go(h, home_folder(), "", .New)
+        .Tool(id) => run_command(h, id)
+        .Section(i) => {
+            let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+                a.closed_sections = a.closed_sections ^ (1u64 << i)
+                true
+            })
+            save_prefs(h)
+            redraw(h)
+        }
+        .Bin => start_job(h, Job { verb: "bin", arg: "", paths: [] })
+        .Settings => open_settings(h)
+        .Page(i) => show_page(h, i)
+        .Setting(id) => press_setting(h, id)
+        .Undo(id) => undo_setting(h, id)
+        .Swatch(i) => set_pref(h, P_ACCENT, if i < ACCENTS { i.to_i32() } else { ACCENT_WINDOWS })
+        .Tab(i) => switch_tab(h, i)
+        .CloseTab(i) => close_tab(h, i)
+        .NewTab => new_tab(h)
+        .Back => go_back(h, .Back)
+        .Forward => go_back(h, .Forward)
+        .Up => go_up(h)
+        .Refresh => refresh(h)
+        .Crumb(i) => {
+            let parts = crumbs(current_path(h))
+            if i + 1 >= parts.len() { open_address(h) } else { go(h, parts[i].path, parts[i + 1].label, .New) }
+        }
+        .Address => open_address(h)
+        .Search => open_search(h)
+        .ClearSearch => { let _ = Win.set_window_text(ui_of(h).search, wide("")) }
+        .Place(i) => {
+            let path = std.hot.try_with_box<App, str>(state_of(h), { a => if i < a.places.len() { a.places[i].path.clone() } else { "" } }) ?? ""
+            if path.is_empty() { return }
+            if pref(h, P_PLACE_TAB) == 1 { open_beside(h, path) } else { go(h, path, "", .New) }
+        }
+        .Scroll | .Hue | .None => focus_files(h)
+    }
+}
+
+/// Handles bloodyfiles' shortcuts before the focused control sees them. `true` when it did.
+pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let ui = ui_of(h)
+    // WM_CHAR: with that setting, typing in the list goes on in the filter.
+    if m.message == 0x102 && m.hwnd == ui.list && m.wparam > 0x20 && m.wparam != 0x7F && ui.prefs.get(P_TYPING) == 1 {
+        open_search(h)
+        let _ = Win.send_message(ui.search, 0x102, m.wparam, m.lparam)
+        return true
+    }
+    if m.message != 0x100 && m.message != 0x104 { return false }
+    let in_list = m.hwnd == ui.list
+    let in_address = m.hwnd == ui.address
+    let in_search = m.hwnd == ui.search
+    // Anything else is the rename box, which needs every key.
+    if !in_list && !in_address && !in_search && m.hwnd != h { return false }
+    let ctrl = key_down(0x11)
+    let shift = key_down(0x10)
+    let alt = key_down(0x12)
+    let k = m.wparam
+    if ctrl && !alt {
+        match k {
+            'T' => if shift { reopen_tab(h) } else { new_tab(h) }
+            // The comma key
+            0xBC => open_settings(h)
+            'W' => {
+                let i = std.hot.try_with_box<App, u64>(state_of(h), { a => a.current }) ?? 0
+                close_tab(h, i)
+            }
+            0x09 => next_tab(h, shift)
+            'L' => open_address(h)
+            'F' => open_search(h)
+            'N' if shift => new_folder(h)
+            'H' => run_command(h, CMD_HIDDEN)
+            'R' => refresh(h)
+            'C' if in_list => run_command(h, if shift { CMD_COPY_PATH } else { CMD_COPY })
+            'X' if in_list => copy_files(h, true)
+            'V' if in_list => paste_files(h)
+            'A' if in_list => select_all(h)
+            _ => {
+                if k < '1' || k > '9' { return false }
+                let n = std.hot.try_with_box<App, u64>(state_of(h), { a => a.tabs.len() }) ?? 1
+                switch_tab(h, if k == '9' { n - 1 } else { k - '1' })
+            }
+        }
+        return true
+    }
+    if alt {
+        match k {
+            0x25 => go_back(h, .Back)
+            0x27 => go_back(h, .Forward)
+            0x26 => go_up(h)
+            'D' => open_address(h)
+            'P' => run_command(h, CMD_PREVIEW)
+            0x0D if in_list => run_command(h, CMD_PROPERTIES)
+            _ => return false
+        }
+        return true
+    }
+    if in_address {
+        match k {
+            0x0D => go_to_typed(h)
+            0x1B => focus_files(h)
+            _ => return false
+        }
+        return true
+    }
+    if in_search {
+        match k {
+            0x1B => {
+                let _ = Win.set_window_text(ui.search, wide(""))
+                focus_files(h)
+            }
+            0x0D | 0x28 => {
+                focus_files(h)
+                if ui.page {
+                    focus_setting(h, 0)
+                    let _ = page_key(h, 0)
+                    return true
+                }
+                if selected_rows(h).len() == 0 {
+                    let first = std.hot.try_with_box<App, i64>(state_of(h), { a => a.listing.first_file() }) ?? 0
+                    set_state(ui.list, first, 3, 3)
+                }
+            }
+            _ => return false
+        }
+        return true
+    }
+    if ui.page { return page_key(h, k) }
+    match k {
+        0x0D => {
+            let row = Win.send_message(ui.list, LVM_GETNEXTITEM, std.u64.MAX, 1)
+            if row < 0 || !toggle_group(h, row.to_u64()) { open_selected(h) }
+        }
+        0x08 => match ui.prefs.get(P_BACKSPACE) {
+            0 => go_up(h)
+            1 => go_back(h, .Back)
+            _ => {}
+        }
+        0x2E => delete_selected(h, shift)
+        0x71 => begin_rename(h)
+        0x74 => refresh(h)
+        0x1B => set_state(ui.list, -1, 0, 2)
+        _ => return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------------------------
+
+/// Windows' own scroll bar doesn't suit glass. The list is a little wider than it looks, with the
+/// part that holds that bar cut off, and a slimmer one is drawn beside it.
+fn place_list(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    let (r, cut) = std.hot.try_with_box<App, (Rect, Point)>(state_of(h), { a => (a.layout().list, a.cut) }) ?? (Rect {}, Point {})
+    if r.is_empty() { return }
+    // Twice, as a new height can bring the bar in or take it away.
+    for _ in 0..2u64 {
+        let frame = Rect {}
+        let _ = Win.get_window_rect(ui.list, mut frame)
+        let extra = frame.width() - client(ui.list).right
+        let _ = Win.set_window_pos(ui.list, 0, r.left, r.top, r.width() + extra, r.height(), 0x14)
+    }
+    if cut.x != r.width() || cut.y != r.height() {
+        let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+            a.cut = Point { x: r.width(), y: r.height() }
+            true
+        })
+        // Windows owns the region from here on.
+        let _ = Win.set_window_region(ui.list, Win.rect_region(0, 0, r.width(), r.height()), 1)
+        // Rows end in rounded corners, so a new width changes all of them.
+        redraw(ui.list)
+    }
+    fit_columns(ui)
+}
+
+/// Follows the list's scrolling.
+fn sync_bar(h: u64) needs { Win } {
+    if on_page(h) { return }
+    let now = ScrollInfo {}
+    if Win.get_scroll_info(ui_of(h).list, 1, mut now) == 0 { now = ScrollInfo {} }
+    now.track = 0
+    let area = std.hot.try_with_box_mut<App, Rect>(state_of(h), { a =>
+        if a.scroll == now { return Rect {} }
+        a.scroll = now
+        a.layout().bar
+    }) ?? Rect {}
+    if !area.is_empty() { let _ = Win.invalidate(h, area, 0) }
+}
+
+fn grab_bar(h: u64, y: i32) needs { Win } {
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let t = a.thumb()
+        // Anywhere else on the bar, the thumb jumps to the pointer.
+        a.grab = if y >= t.top && y < t.bottom { y - t.top } else { t.height() / 2 }
+        true
+    })
+    let _ = Win.set_capture(h)
+    drag_bar(h, y)
+}
+
+fn drag_bar(h: u64, y: i32) needs { Win } {
+    let (list, rows) = std.hot.try_with_box<App, (u64, i64)>(state_of(h), { a =>
+        let t = a.thumb()
+        let track = a.track(a.layout())
+        let room = (track.height() - t.height()).to_i64()
+        if t.is_empty() || room <= 0 { return (a.ui.list, 0) }
+        let most = (a.scroll.max - a.scroll.min + 1).to_i64() - a.scroll.page.to_i64()
+        let at = (y - a.grab - track.top).to_i64()
+        let to = if at < 0 { 0 } else if at > room { most } else { (at * most + room / 2) / room };
+        (a.ui.list, to - a.scroll.pos.to_i64())
+    }) ?? (0, 0)
+    if rows == 0 { return }
+    if on_page(h) {
+        scroll_page(h, rows.to_i32())
+        return
+    }
+    let row = Rect {}
+    let _ = Win.send_rect(list, LVM_GETITEMRECT, 0, mut row)
+    // LVM_SCROLL, in pixels
+    let _ = Win.send_message(list, 0x1014, 0, rows * row.height().to_i64())
+    let _ = Win.update_window(list)
+}
+
+fn release_bar(h: u64) needs { Win } {
+    let held = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let was = a.grab >= 0
+        a.grab = -1
+        was
+    }) ?? false
+    if !held { return }
+    let _ = Win.release_capture()
+    redraw(h)
+}
+
+fn place_children(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    let r = client(h)
+    let l = layout_of(ui, r.right, r.bottom)
+    let flags: u32 = 0x14
+    place_list(h)
+    let line = ui.px(20)
+    let y = l.address.top + (l.address.bottom - l.address.top - line) / 2
+    let _ = Win.set_window_pos(ui.address, 0, l.address.left + ui.px(16), y, l.address.width() - ui.px(32), line, flags)
+    let _ = Win.set_window_pos(ui.search, 0, l.search.left + ui.px(33), y, l.search.width() - ui.px(66), line, flags)
+}
+
+const DATE_WIDTH: i32 = 158
+const KIND_WIDTH: i32 = 144
+const SIZE_WIDTH: i32 = 92
+
+/// Exact bytes need more room than `1.4 MB`.
+fn size_width(ui: Ui) -> i32 { ui.px(if ui.prefs.get(P_UNITS) == 2 { 136 } else { SIZE_WIDTH }) }
+
+fn column_width(ui: Ui, i: u64) -> i32 needs { Win } { Win.send_message(ui.list, LVM_GETCOLUMNWIDTH, i, 0).to_i32() }
+
+fn set_column(ui: Ui, i: u64, w: i32) needs { Win } {
+    if column_width(ui, i) != w { let _ = Win.send_message(ui.list, LVM_SETCOLUMNWIDTH, i, w.to_i64()) }
+}
+
+/// The name column takes whatever room the others leave. When that's too little, the type goes
+/// first and then the date, so the list never needs to scroll sideways.
+fn fit_columns(ui: Ui) needs { Win } {
+    let room = client(ui.list).right
+    if room <= 0 { return }
+    let size = column_width(ui, 3)
+    let date = column_width(ui, 1)
+    let kind = column_width(ui, 2)
+    if date == 0 { date = ui.px(DATE_WIDTH) }
+    if kind == 0 { kind = ui.px(KIND_WIDTH) }
+    if size == 0 { size = size_width(ui) }
+    if !ui.prefs.on(P_COL_DATE) { date = 0 }
+    if !ui.prefs.on(P_COL_TYPE) { kind = 0 }
+    if !ui.prefs.on(P_COL_SIZE) { size = 0 }
+    let least = ui.px(170)
+    if room - date - kind - size < least { kind = smaller(kind, ui.px(KIND_WIDTH)) }
+    if room - date - kind - size < least { kind = 0 }
+    if room - date - size < least { date = smaller(date, ui.px(DATE_WIDTH)) }
+    if room - date - size < least { date = 0 }
+    set_column(ui, 1, date)
+    set_column(ui, 2, kind)
+    set_column(ui, 3, size)
+    set_column(ui, 0, larger(room - date - kind - size, ui.px(80)))
+}
+
+/// After a column's edge was dragged. The name's edge is shared with the date, which gives way.
+fn on_column_dragged(h: u64, column: u64) needs { Win } {
+    let ui = ui_of(h)
+    if column == 0 && ui.prefs.on(P_COL_DATE) {
+        let rest = client(ui.list).right - column_width(ui, 0) - column_width(ui, 2) - column_width(ui, 3)
+        set_column(ui, 1, larger(rest, ui.px(70)))
+    }
+    fit_columns(ui)
+    redraw(ui.header)
+}
+
+fn on_size(h: u64) needs { Win, Gfx } {
+    let r = client(h)
+    // DWMWA_CAPTION_BUTTON_BOUNDS, measured from the window's own corner.
+    let buttons = Rect {}
+    let _ = Gfx.dwm_get_rect(h, 5, mut buttons, 16)
+    let frame = Rect {}
+    let _ = Win.get_window_rect(h, mut frame)
+    let corner = Point { x: r.right }
+    let _ = Win.client_to_screen(h, mut corner)
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.width = r.right
+        a.height = r.bottom
+        a.side_scroll = 0
+        a.ui.caption_width = larger(corner.x - (frame.left + buttons.left), 0)
+        a.ui.caption_height = larger(frame.top + buttons.bottom - corner.y, 0)
+        true
+    })
+    place_children(h)
+    redraw(h)
+}
+
+/// How far a maximized window's edge hangs off the screen.
+fn frame_size(h: u64) -> i32 needs { Win, Gfx } {
+    let dpi = Win.get_dpi_for_window(h)
+    Gfx.metric(33, dpi) + Gfx.metric(92, dpi)
+}
+
+/// What part of the window the pointer is on, for Windows to resize and drag it by. Tabs sit where
+/// a title bar would be, so the space beside them drags the window.
+fn hit_frame(h: u64, w: u64, l: i64) -> i64 needs { Win, Gfx } {
+    let answer: i64 = 0
+    if Gfx.dwm_proc(h, 0x84, w, l, mut answer) != 0 { return answer }
+    let usual = Win.def_window_proc(h, 0x84, w, l)
+    if usual != 1 { return usual }
+    let p = Point { x: low(l), y: high(l) }
+    let _ = Win.screen_to_client(h, mut p)
+    if Win.is_zoomed(h) == 0 && p.y < frame_size(h) - 2 { return 12 }
+    let (bar, hit) = std.hot.try_with_box<App, (i32, Hit)>(state_of(h), { a => (a.layout().tabs.bottom, a.hit_test(p.x, p.y)) }) ?? (0, .None)
+    if p.y < bar && hit == .None { 2 } else { 1 }
+}
+
+/// Makes a control paint solid. On glass, Windows treats ordinary controls' colours as see-through.
+fn solid(h: u64, on: bool) needs { Win, Gfx } {
+    let style = Win.get_window_long(h, -20)
+    let _ = Win.set_window_long(h, -20, if on { style | 0x8_0000 } else { style & ~0x8_0000i64 })
+    if on { let _ = Gfx.set_layered(h, 0, 255, 2) }
+}
+
+/// Windows' accent color, which it stores as 0xAABBGGRR.
+fn windows_accent() -> u32 needs { Win } { colorref(reg_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor", 0xFFD4_7800)) }
+
+/// Glass, fonts and colors for the settings and the monitor's scale.
+fn dress(h: u64) needs { Win, Gfx } {
+    let prefs = ui_of(h).prefs
+    let zooms: [u32; 6] = [80, 90, 100, 110, 125, 150]
+    let dpi = Win.get_dpi_for_window(h) * zooms[prefs.get(P_ZOOM).to_u64()] / 100
+    let scale = Ui { dpi, ..ui_of(h) }
+    let small: i32 = 16
+    let tall: i32 = 16
+    let _ = Win.image_list_size(scale.icons, mut small, mut tall)
+    let info = ShFileInfoW {}
+    let big = if scale.px(16) > small + 2 { Win.sh_get_file_info(wide("folder"), ATTR_DIR, mut info, 696, 0x4010) } else { 0 }
+    let theme = prefs.get(P_THEME)
+    let dark = if theme == 0 {
+        reg_dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1) == 0
+    } else {
+        theme != THEME_LIGHT
+    }
+    let on: u32 = if dark { 1 } else { 0 }
+    let _ = Win.dwm_set_attribute(h, 20, mut on, 4)
+    // DWMWA_SYSTEMBACKDROP_TYPE: 1 is none, 2 Mica, 3 blurred glass and 4 Mica Alt. Left to itself,
+    // it's glass in the dark and softer Mica in the light. Windows 10 has none of them, and says so.
+    let want_glass = prefs.get(P_MATERIAL) != MATERIAL_SOLID && theme != THEME_BLACK
+    let backdrop: u32 = if !want_glass { 1 } else {
+        match prefs.get(P_MATERIAL) {
+            1 => 3
+            2 => 2
+            3 => 4
+            _ => if dark { 3 } else { 2 }
+        }
+    }
+    let glass = Win.dwm_set_attribute(h, 38, mut backdrop, 4) >= 0 && want_glass
+    // DWMWA_WINDOW_CORNER_PREFERENCE: Windows' choice, slightly round, or square.
+    let corners: u32 = match prefs.get(P_CORNERS) {
+        0 => 0
+        1 => 3
+        _ => 1
+    }
+    let _ = Win.dwm_set_attribute(h, 33, mut corners, 4)
+
+    let .Some(a) = take(h) else { return }
+    let old = a.ui
+    let ui = Ui { dpi, dark, glass, big_icons: big, system_accent: windows_accent(), ..old }
+    ui.recolor()
+    let faces: Vec<str> = ["Segoe UI Variable Text", "Segoe UI", "Bahnschrift", "Cascadia Mono", "Trebuchet MS", "Verdana"]
+    let own = prefs.get(P_FONT) == 0
+    let face = faces[prefs.get(P_FONT).to_u64()].clone()
+    // Verdana and Cascadia are wide, so they're drawn a little smaller.
+    let less: i32 = if prefs.get(P_FONT) == 3 || prefs.get(P_FONT) == 5 { 1 } else { 0 }
+    ui.font = make_font(ui, 14 - less, 400, face, 5)
+    ui.bold = make_font(ui, 14 - less, 600, face, 5)
+    ui.small = make_font(ui, 12 - less, 400, if own { "Segoe UI Variable Small" } else { face.clone() }, 5)
+    ui.title = make_font(ui, 22 - less, 600, if own { "Segoe UI Variable Display" } else { face }, 5)
+    ui.mono = make_font(ui, 12, 400, "Consolas", 5)
+    ui.tall = make_font(ui, 21, 400, "Segoe UI Variable Text", 5)
+    // Plain smoothing: ClearType puts coloured edges on thin symbols.
+    ui.glyphs = make_font(ui, 16, 400, "Segoe Fluent Icons", 4)
+    ui.tiny_glyphs = make_font(ui, 11, 400, "Segoe Fluent Icons", 4)
+    ui.huge_glyphs = make_font(ui, 40, 400, "Segoe Fluent Icons", 4)
+    ui.theme = Gfx.open_theme(h, wide("TEXTSTYLE"))
+    // A list control's rows are as tall as its images, so this empty list sets the height.
+    ui.spacer = Win.image_list_create(ui.px(36), by_width(ui, P_ROWS, 24, 30, 38), 0x20, 1, 1)
+    a.ui = ui
+    put(h, move a)
+
+    let s = skin_of(ui)
+    let caption = if glass { 0xFFFF_FFFFu32 } else { colorref(s.base) }
+    let _ = Win.dwm_set_attribute(h, 35, mut caption, 4)
+    // The margins are left, right, top and bottom. -1 puts glass behind the whole window.
+    let _ = Gfx.extend_frame(h, if glass { Rect { left: -1, top: -1, right: -1, bottom: -1 } } else { Rect { right: ui.px(42) } })
+    // Dark text would vanish on glass, so the light list paints solid, and text boxes always do.
+    solid(ui.list, glass && !dark)
+    for w in [ui.address, ui.search] { solid(w, glass) }
+    // Nothing of this theme shows any more, but it sets the colours Windows falls back on.
+    let _ = Win.set_window_theme(ui.list, wide(if dark { "DarkMode_Explorer" } else { "Explorer" }), 0)
+    let _ = Win.set_window_theme(ui.header, wide(if dark { "DarkMode_ItemsView" } else { "ItemsView" }), 0)
+    let back = colorref(premultiplied(s.card)).to_i64()
+    let _ = Win.send_message(ui.list, 0x1001, 0, back)
+    let _ = Win.send_message(ui.list, 0x1026, 0, back)
+    let _ = Win.send_message(ui.list, 0x1024, 0, colorref(s.text).to_i64())
+    for w in [ui.list, ui.address, ui.search] {
+        let _ = Win.send_message(w, 0x30, ui.font, 1)
+    }
+    let _ = Win.send_message(ui.header, 0x30, ui.tall, 0)
+    let _ = Win.send_message(ui.list, LVM_SETIMAGELIST, 1, ui.spacer.to_i64())
+    let widths: [i32; 4] = [300, ui.px(DATE_WIDTH), ui.px(KIND_WIDTH), size_width(ui)]
+    for i in 1..4u64 { let _ = Win.send_message(ui.list, LVM_SETCOLUMNWIDTH, i, widths[i].to_i64()) }
+    let _ = Win.set_window_theme(ui.tips, wide(if dark { "DarkMode_Explorer" } else { "Explorer" }), 0)
+    // TTM_SETMAXTIPWIDTH, so a long path wraps.
+    let _ = Win.send_message(ui.tips, 0x418, 0, ui.px(420).to_i64())
+    if old.font != 0 {
+        let _ = Win.image_list_destroy(old.spacer)
+        let _ = Gfx.close_theme(old.theme)
+        for o in [old.font, old.bold, old.small, old.mono, old.title, old.tall, old.glyphs, old.tiny_glyphs, old.huge_glyphs] { let _ = Win.delete_object(o) }
+    }
+}
+
+fn make_font(ui: Ui, size: i32, weight: i32, face: str, smoothing: u32) -> u64 needs { Win } {
+    Win.create_font(-ui.px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, smoothing, 0, wide(face))
+}
+
+fn on_paint(h: u64) needs { Win, Gfx, std.Unsafe } {
+    let ps = PaintStruct {}
+    let dc = Win.begin_paint(h, mut ps)
+    if take(h) is .Some(a) {
+        let b = move a
+        b.paint(dc, ps.rect)
+        put(h, move b)
+    }
+    let _ = Win.end_paint(h, ps)
+}
+
+@c_fn("bf_wnd_proc")
+pub fn wnd_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Win, Gfx, Shell, Com, Threads, std.sys.Host } { on_message(h, m, w, l) }
+}
+
+fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Com, Threads, std.Unsafe, std.sys.Fs } {
+    match m {
+        // WM_NCCALCSIZE: no title bar, so the tabs start at the very top. The other edges stay.
+        0x0083 if w != 0 => {
+            let p = std.ffi.MutPtr.from_raw<Rect>(l.to_u64())
+            let top = p.read().top
+            let answer = Win.def_window_proc(h, m, w, l)
+            if answer != 0 { return answer }
+            p.write(Rect { top: if Win.is_zoomed(h) != 0 { top + frame_size(h) } else { top }, ..p.read() })
+        }
+        0x0084 => return hit_frame(h, w, l)
+        0x02A2 => {
+            let answer: i64 = 0
+            if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
+            return Win.def_window_proc(h, m, w, l)
+        }
+        // WM_COPYDATA: a helper sends the preview's picture.
+        0x004A => return on_picture(h, l)
+        WM_TEXT => on_text(h, w)
+        0x000F => on_paint(h)
+        0x0014 => return 1
+        0x0005 => on_size(h)
+        0x004E => return on_notify(h, l)
+        0x0007 => {
+            let ui = ui_of(h)
+            if !ui.page { let _ = Win.set_focus(ui.list) }
+        }
+        // WM_GETMINMAXINFO: smaller than this, nothing useful fits.
+        0x0024 => {
+            let scale = Ui { dpi: Win.get_dpi_for_window(h) }
+            let p = std.ffi.MutPtr.from_raw<i32>(l.to_u64())
+            p.write_at(6, scale.px(420))
+            p.write_at(7, scale.px(340))
+        }
+        // WM_CLOSE
+        0x0010 => {
+            let n = std.hot.try_with_box<App, u64>(state_of(h), { a => a.tabs.len() }) ?? 0
+            if n > 1 && pref(h, P_ASK_CLOSE) == 1 && !confirm(h, "Close all ${format_count(n)} tabs?") { return 0 }
+            return Win.def_window_proc(h, m, w, l)
+        }
+        // WM_COMMAND from the two edit boxes: EN_CHANGE and EN_KILLFOCUS.
+        0x0111 => {
+            let ui = ui_of(h)
+            let code = (w >> 16) & 0xFFFF
+            if l.to_u64() == ui.search && code == 0x300 { on_search(h) }
+            if l.to_u64() == ui.address && code == 0x200 { close_address(h) }
+            if l.to_u64() == ui.search && code == 0x200 {
+                let _ = Win.show_window(ui.search, 0)
+                show_search(h, false)
+            }
+        }
+        // WM_CTLCOLOREDIT
+        0x0133 => {
+            return edit_colors(ui_of(h), w)
+        }
+        0x0200 => {
+            if std.hot.try_with_box<App, bool>(state_of(h), { a => a.grab >= 0 }) ?? false {
+                drag_bar(h, high(l))
+                return 0
+            }
+            if std.hot.try_with_box<App, bool>(state_of(h), { a => a.page.sliding }) ?? false {
+                slide_hue(h, low(l))
+                return 0
+            }
+            set_hot(h, hit_at(h, l))
+            relay_tip(h, m, w, l)
+            let _ = Win.track_leave(TrackMouse { cb: 24, flags: 2, hwnd: h, hover: 0 })
+        }
+        0x02A3 => set_hot(h, .None)
+        // WM_LBUTTONDOWN and WM_LBUTTONDBLCLK
+        0x0201 | 0x0203 => {
+            relay_tip(h, 0x0201, w, l)
+            let hit = hit_at(h, l)
+            let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+                a.page.keys = false
+                true
+            })
+            if m == 0x0203 && pref(h, P_TAB_DOUBLE) == 1 {
+                if hit is .Tab(i) {
+                    close_tab(h, i)
+                    return 0
+                }
+            }
+            match hit {
+                .Scroll => grab_bar(h, high(l))
+                .Hue => grab_hue(h, low(l))
+                _ => on_click(h, hit)
+            }
+        }
+        // WM_LBUTTONUP and WM_CAPTURECHANGED
+        0x0202 | 0x0215 => if !release_hue(h) { release_bar(h) }
+        0x0208 => match hit_at(h, l) {
+            .Tab(i) | .CloseTab(i) => close_tab(h, i)
+            .Place(i) => {
+                let path = std.hot.try_with_box<App, str>(state_of(h), { a => a.places[i].path.clone() }) ?? ""
+                open_beside(h, path)
+            }
+            .Home => open_beside(h, home_folder())
+            _ => {}
+        }
+        0x0205 => if hit_at(h, l) is .Place(i) { place_menu(h, i) }
+        0x020C => go_back(h, if ((w >> 16) & 1) != 0 { .Back } else { .Forward })
+        0x020A => {
+            let delta = high(w.to_i64())
+            if !on_page(h) || !wheel_page(h, delta, low(l)) { scroll_side(h, delta) }
+        }
+        0x007B => if w == ui_of(h).list {
+            if pref(h, P_FULL_MENU) == 1 { run_command(h, CMD_MORE) } else { list_menu(h, .None) }
+        }
+        0x0113 => on_timer(h, w)
+        WM_LISTED => on_listed(h, w)
+        WM_ICONS => on_icons(h, w)
+        WM_STEM => select_stem(h)
+        WM_JOB_DONE => refresh_unwatched(h)
+        WM_FIT => on_column_dragged(h, w)
+        WM_PREFS => on_prefs(h)
+        WM_COLUMNS => columns_menu(h)
+        WM_MIDDLE => {
+            let path = std.hot.try_with_box<App, str>(state_of(h), { a =>
+                match a.listing.entry_at(w) {
+                    .Some(e) => if a.listing.entries[e].is_dir() { join_path(a.listing.path, a.listing.name(e)) } else { "" }
+                    .None => ""
+                }
+            }) ?? ""
+            if !path.is_empty() { open_beside(h, path) }
+        }
+        WM_CHANGED => {
+            let current = std.hot.try_with_box<App, bool>(state_of(h), { a => a.read_id == w }) ?? false
+            if current { refresh_soon(h) }
+        }
+        // WM_ACTIVATE: folders that can't be watched catch up when the window comes back.
+        0x0006 => {
+            if (w & 0xFFFF) != 0 {
+                refresh_unwatched(h)
+                update_status(h)
+                let _ = Win.set_timer(h, TIMER_MINUTE, 60_000, 0)
+            } else {
+                let _ = Win.kill_timer(h, TIMER_MINUTE)
+            }
+            return Win.def_window_proc(h, m, w, l)
+        }
+        // WM_DEVICECHANGE: a drive came or went.
+        0x0219 => { let _ = Win.set_timer(h, TIMER_PLACES, 600, 0) }
+        // WM_SETTINGCHANGE and WM_DWMCOLORIZATIONCOLORCHANGED
+        0x001A | 0x0320 => {
+            dress(h)
+            redraw(h)
+        }
+        0x02E0 => {
+            let r = std.ffi.Ptr.from_raw<Rect>(l.to_u64()).read()
+            let _ = Win.set_window_pos(h, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14)
+            dress(h)
+            on_size(h)
+        }
+        0x0002 => {
+            on_close(h)
+            Win.post_quit_message(0)
+        }
+        _ => return Win.def_window_proc(h, m, w, l)
+    }
+    0
+}
+
+fn scroll_side(h: u64, delta: i32) needs { Win } {
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let side = layout_of(a.ui, a.width, a.height).side
+        let most = a.side_height - (side.bottom - side.top)
+        let to = a.side_scroll - delta / 2
+        a.side_scroll = if most <= 0 || to < 0 { 0 } else if to > most { most } else { to }
+        true
+    })
+    redraw(h)
+}
+
+fn on_timer(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    if id == TIMER_MINUTE {
+        redraw(ui_of(h).list)
+        return
+    }
+    let _ = Win.kill_timer(h, id)
+    match id {
+        TIMER_PREVIEW => load_preview(h)
+        TIMER_REFRESH => refresh(h)
+        TIMER_STATUS => update_status(h)
+        TIMER_PLACES => {
+            reload_places(h)
+        }
+        TIMER_ABOUT => update_about(h)
+        // A slow folder: stop showing the last one's files.
+        TIMER_SLOW => {
+            let .Some(a) = take(h) else { return }
+            let waiting = a.loading && a.listing.path != a.tabs[a.current].path
+            if waiting { a.listing = Listing.empty() }
+            let ui = a.ui
+            put(h, move a)
+            if waiting {
+                show_rows(ui, 0, false)
+                redraw(h)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Re-reads the folder shortly. A busy one is re-read at most a fifth of the time.
+fn refresh_soon(h: u64) needs { Win } {
+    let wait = std.hot.try_with_box_mut<App, u64>(state_of(h), { a =>
+        if a.refresh_due { return 0 }
+        a.refresh_due = true
+        if a.read_ms * 4 > 250 { a.read_ms * 4 } else { 250 }
+    }) ?? 0
+    if wait > 0 { let _ = Win.set_timer(h, TIMER_REFRESH, wait.to_u32(), 0) }
+}
+
+fn refresh_unwatched(h: u64) needs { Win, Threads } {
+    let blind = std.hot.try_with_box<App, bool>(state_of(h), { a => a.watch == 0 && !a.loading }) ?? false
+    if blind { refresh(h) }
+}
+
+fn on_close(h: u64) needs { Win, std.Unsafe, std.sys.Fs } {
+    let state = state_of(h)
+    let .Some(a) = std.hot.try_box_into_inner<App>(state) else { return }
+    let _ = Win.set_window_long(h, GWLP_USERDATA, 0)
+    if a.watch != 0 { let _ = Win.find_close_change(a.watch) }
+    // Everything else was saved when it changed, perhaps by another window.
+    let s = load_settings()
+    if a.ui.prefs.on(P_KEEP_SIZE) {
+        s.maximized = Win.is_zoomed(h) != 0
+        if !s.maximized && Win.is_iconic(h) == 0 {
+            let dpi = Win.get_dpi_for_window(h).to_i32()
+            s.width = a.width * 96 / dpi
+            s.height = a.height * 96 / dpi
+        }
+    }
+    s.tabs.clear()
+    if a.ui.prefs.get(P_START) == 1 {
+        s.current = 0
+        for i in 0..a.tabs.len() {
+            if a.tabs[i].path == PAGE { continue }
+            if i <= a.current { s.current = s.tabs.len() }
+            s.tabs.push(a.tabs[i].path.clone())
+        }
+    }
+    save_settings(s)
+}
+
+/// Lets Windows' tip window know where the mouse is.
+fn relay_tip(h: u64, m: u32, w: u64, l: i64) needs { Win } {
+    let tips = ui_of(h).tips
+    if tips != 0 { let _ = Win.send_msg(tips, 0x407, 0, Msg { hwnd: h, message: m, wparam: w, lparam: l }) }
+}
+
+/// Sits in front of the list's own handler: header colours and the extra mouse buttons.
+@c_fn("bf_list_proc")
+pub fn list_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Win, Gfx } {
+        let owner = Win.get_window_long(h, GWLP_PARENT).to_u64()
+        if m == 0x020C {
+            let _ = Win.post_message(owner, m, w, l)
+            return 1
+        }
+        if m == 0x02A3 { set_hot_row(owner, -1) }
+        // The middle button opens a folder in a new tab.
+        if m == 0x0208 {
+            let t = HitTest { x: low(l), y: high(l) }
+            let row = Win.send_hit(h, LVM_HITTEST, 0, mut t)
+            if row >= 0 { let _ = Win.post_message(owner, WM_MIDDLE, row.to_u64(), 0) }
+            return 0
+        }
+        match m {
+            // Everything that can scroll: painting, sizing, keys, timers, the wheel and requests.
+            0x000F | 0x0005 | 0x0100 | 0x0113 | 0x0115 | 0x020A | 0x1013 | 0x1014 | 0x102F => {
+                let answer = Win.call_window_proc(Win.get_window_long(h, GWLP_USERDATA), h, m, w, l)
+                sync_bar(owner)
+                return answer
+            }
+            _ => {}
+        }
+        // WM_NCCALCSIZE: columns always fit, so there's no sideways scroll bar.
+        if m == 0x0083 {
+            let style = Win.get_window_long(h, -16)
+            if (style & 0x10_0000) != 0 { let _ = Win.set_window_long(h, -16, style & ~0x10_0000i64) }
+        }
+        // The rename box asks its parent, the list, for colours.
+        if m == 0x0133 { return edit_colors(ui_of(owner), w) }
+        if m == 0x004E {
+            let hdr = std.ffi.Ptr.from_raw<NmHdr>(l.to_u64()).read()
+            // HDN_ENDTRACK and HDN_DIVIDERDBLCLICK
+            if hdr.code.to_i32() == -327 || hdr.code.to_i32() == -325 {
+                let _ = Win.post_message(owner, WM_FIT, std.ffi.Ptr.from_raw<NmHeader>(l.to_u64()).read().item.to_u64(), 0)
+            }
+            // NM_RCLICK on the titles
+            if hdr.code.to_i32() == -5 {
+                let _ = Win.post_message(owner, WM_COLUMNS, 0, 0)
+                return 1
+            }
+            if hdr.code.to_i32() == -12 {
+                let d = std.ffi.Ptr.from_raw<NmCustomDraw>(l.to_u64()).read()
+                if d.stage == 1 { return 0x30 }
+                if d.stage == 0x10001 {
+                    draw_title(owner, d, d.rect, d.item)
+                    return 4
+                }
+                // Afterwards, the space past the last title.
+                if d.stage == 2 {
+                    let head = hdr.from
+                    let rest = client(head)
+                    for i in 0..4u64 {
+                        let r = Rect {}
+                        let _ = Win.send_rect(head, 0x1207, i, mut r)
+                        rest.left = larger(rest.left, r.right)
+                    }
+                    draw_title(owner, d, rest, 4)
+                    return 0
+                }
+            }
+        }
+        Win.call_window_proc(Win.get_window_long(h, GWLP_USERDATA), h, m, w, l)
+    }
+}
+
+/// Colours for the address, filter and rename boxes.
+fn edit_colors(ui: Ui, dc: u64) -> i64 needs { Win } {
+    let s = skin_of(ui)
+    let _ = Win.set_text_color(dc, colorref(s.text))
+    let _ = Win.set_bk_color(dc, colorref(s.typing))
+    let _ = Win.set_dc_brush_color(dc, colorref(s.typing))
+    Win.get_stock_object(18).to_i64()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------------------------
+
+/// Shows a file's name and facts in the preview pane at once. Its picture or text comes later.
+fn App.start_preview(mut a: App, only: Option<u64>) needs { Win } {
+    let next = Preview { id: a.preview.id }
+    if only is .Some(e) {
+        let entry = a.listing.entries[e]
+        let name = a.listing.name(e)
+        let key = kind_key(name, entry.is_dir())
+        learn_kind(mut a, key)
+        next.path = join_path(a.listing.path, name)
+        next.when = format_time(entry.mtime, a.ui.prefs.get(P_DATES) == 2)
+        next.size = if entry.is_dir() { "" } else { a.ui.size(entry.size) }
+        next.kind = match a.kinds.get_view(key) {
+            .Some(k) => k.label.clone()
+            .None => ""
+        }
+        next.title = a.ui.shown_name(name, entry.is_dir())
+    }
+    if next.path == a.preview.path && next.when == a.preview.when && next.size == a.preview.size { return }
+    if a.preview.bitmap != 0 { let _ = Win.delete_object(a.preview.bitmap) }
+    next.id += 1
+    a.preview = move next
+}
+
+/// Drops the preview, so the next look at the selection makes it again.
+fn forget_preview(h: u64) needs { Win } {
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        if a.preview.bitmap != 0 { let _ = Win.delete_object(a.preview.bitmap) }
+        a.preview = Preview { id: a.preview.id + 1 }
+        true
+    })
+}
+
+/// Fetches what the preview pane is waiting for. Text is read on a thread. Pictures come from
+/// Windows' own thumbnails, made in a helper so their decoders never load into this process.
+fn load_preview(h: u64) needs { Win, Threads, std.sys.Fs } {
+    let (path, id, size, open) = std.hot.try_with_box<App, (str, u64, i32, bool)>(state_of(h), { a =>
+        (a.preview.path.clone(), a.preview.id, larger(a.layout().preview.width() - a.ui.px(36), 1), !a.layout().preview.is_empty())
+    }) ?? ("", 0, 0, false)
+    if !open || path.is_empty() { return }
+    let prefs = ui_of(h).prefs
+    if prefs.on(P_TEXT_SHOWN) && is_text_name(leaf_name(path)) {
+        start_thread(Threads.text_thread(), std.hot.box_new_shared<TextJob>(TextJob { hwnd: h, id, path }))
+    } else if prefs.on(P_PICTURES_SHOWN) {
+        start_job(h, Job { verb: "thumb", arg: "$id|$size|$h", paths: [move path] })
+    }
+}
+
+fn on_text(h: u64, answer: u64) needs { Win } {
+    let .Some(done) = std.hot.try_box_into_inner<TextDone>(answer) else { return }
+    let area = std.hot.try_with_box_mut<App, Rect>(state_of(h), { a =>
+        if a.preview.id != done.id { return Rect {} }
+        a.preview.text = done.text.clone()
+        a.layout().preview
+    }) ?? Rect {}
+    if !area.is_empty() { let _ = Win.invalidate(h, area, 0) }
+}
+
+/// Takes in a picture sent by a helper: its width and height, then its pixels.
+fn on_picture(h: u64, l: i64) -> i64 needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let d = std.ffi.Ptr.from_raw<CopyData>(l.to_u64()).read()
+    if d.id == PICKED_FOLDER {
+        if d.data.is_null() || d.size > 65534 { return 0 }
+        let p = std.ffi.Ptr.from_raw<u16>(d.data.raw())
+        let units: Vec<u16> = []
+        for i in 0..(d.size / 2).to_u64() { units.push(p.read_at(i)) }
+        on_folder_picked(h, from_wide(units))
+        return 1
+    }
+    if d.data.is_null() || d.size < 12 { return 0 }
+    let w = d.data.read_at(0)
+    let t = d.data.read_at(1)
+    // Any program can send this message, so nothing in it is trusted.
+    if w == 0 || t == 0 || w > 2048 || t > 2048 || d.size.to_u64() != 8 + w.to_u64() * t.to_u64() * 4 { return 0 }
+    let wanted = std.hot.try_with_box<App, bool>(state_of(h), { a => a.preview.id == d.id && a.preview.bitmap == 0 }) ?? false
+    if !wanted { return 1 }
+    let at: u64 = 0
+    let bitmap = Gfx.create_dib(0, BitmapInfo { width: w.to_i32(), height: -t.to_i32() }, 0, mut at, 0, 0)
+    if bitmap == 0 || at == 0 { return 0 }
+    let to = std.ffi.MutPtr.from_raw<u32>(at)
+    for i in 0..w.to_u64() * t.to_u64() { to.write_at(i, d.data.read_at(i + 2)) }
+    let area = std.hot.try_with_box_mut<App, Rect>(state_of(h), { a =>
+        a.preview.bitmap = bitmap
+        a.preview.width = w.to_i32()
+        a.preview.height = t.to_i32()
+        a.layout().preview
+    }) ?? Rect {}
+    let _ = Win.invalidate(h, area, 0)
+    1
+}
+
+/// Opens the window on `start`, or on what Settings says when that's empty, and runs until it closes.
+pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, DropCallbacks, Com, std.Unsafe, std.sys.Fs } {
+    let inst = Win.get_module_handle(0)
+    // The modern list control comes from shell32's own manifest, resource 124. It's switched on for
+    // this thread, since Blood's manifest already took the one process-wide slot.
+    let sysdir = Win.heap_alloc(Win.get_process_heap(), 8, 1040)
+    let _ = Win.get_system_directory(sysdir, 520)
+    let ctx = Win.create_act_ctx(ActCtxW {
+        cb_size: std.mem.size_of<ActCtxW>().to_u32(), flags: 0xC, source: wide_static("shell32.dll")
+        arch: 0, lang: 0, dir: sysdir, resource: 124, app_name: 0, module: 0
+    })
+    let cookie: u64 = 0
+    let _ = Win.activate_act_ctx(ctx, mut cookie)
+    let settings = load_settings()
+    set_menu_theme(settings.prefs.get(P_THEME))
+    let atom = Win.register_class(WndClassExW {
+        cb_size: std.mem.size_of<WndClassExW>().to_u32(), style: 8, wnd_proc: Procs.wnd_proc()
+        cls_extra: 0, wnd_extra: 0, instance: inst, icon: Win.load_icon(inst, 1), cursor: Win.load_cursor(0, 32512)
+        background: 0, menu_name: 0, class_name: wide_static("bloodyfiles"), icon_sm: 0
+    })
+    if atom == 0 { return 3 }
+    // WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
+    let h = Win.create_window(0, wide("bloodyfiles"), wide("bloodyfiles"), 0x02CF_0000, std.i32.MIN, 0, 1000, 700, 0, 0, inst, 0)
+    if h == 0 { return 4 }
+    // Report view, owner data, edit labels, always show the selection, share image lists.
+    let list = Win.create_window(0, wide("SysListView32"), wide(""), 0x5001_1249, 0, 0, 10, 10, h, 1, inst, 0)
+    // Child edits that scroll sideways. They show only while in use.
+    let address = Win.create_window(0, wide("EDIT"), wide(""), 0x4000_0080, 0, 0, 10, 10, h, 2, inst, 0)
+    let search = Win.create_window(0, wide("EDIT"), wide(""), 0x4000_0080, 0, 0, 10, 10, h, 3, inst, 0)
+    if list == 0 || address == 0 || search == 0 { return 5 }
+    let header = Win.send_message(list, 0x101F, 0, 0).to_u64()
+    // Full row select, header drag, double buffering, label tips.
+    let _ = Win.send_message(list, 0x1036, 0, 0x14030)
+    let titles: Vec<str> = ["Name", "Date modified", "Type", "Size"]
+    for i in 0..4u64 {
+        let col = LvColumnW { mask: 0x7, fmt: if i == 3 { 1 } else { 0 }, cx: 100, text: wide_static(titles[i]) }
+        let _ = Win.send_column(list, 0x1061, i, col)
+    }
+    let _ = Win.send_text(search, 0x1501, 1, wide("Filter"))
+    let info = ShFileInfoW {}
+    let images = Win.sh_get_file_info(wide("folder"), ATTR_DIR, mut info, 696, 0x4011)
+    // Hides the dotted focus box until the keyboard is used.
+    let _ = Win.send_message(list, 0x127, 0x1_0001, 0)
+
+    // A pop-up that ignores `&` and shows even while the window is behind others.
+    let tips = Win.create_window(8, wide("tooltips_class32"), wide(""), 0x8000_0003, 0, 0, 0, 0, h, 0, inst, 0)
+    let tip_text = Win.heap_alloc(Win.get_process_heap(), 8, MOST_TIP * 2)
+    let _ = Win.send_tool(tips, 0x432, 0, ToolInfo { hwnd: h, area: Rect {}, text: std.ffi.Ptr.as_const(tip_text) })
+
+    let tabs: Vec<Tab> = []
+    let current: u64 = 0
+    if !start.is_empty() {
+        tabs.push(a_tab(start))
+    } else if settings.prefs.get(P_START) == 1 {
+        for t in settings.tabs { tabs.push(a_tab(t)) }
+        if settings.current < tabs.len() { current = settings.current }
+    } else if settings.prefs.get(P_START) == 2 && !settings.folder.is_empty() {
+        tabs.push(a_tab(settings.folder))
+    }
+    if tabs.len() == 0 { tabs.push(a_tab(home_folder())) }
+
+    let ui = Ui { main: h, list, header, address, search, tips, tip_text: tip_text.raw(), icons: images, prefs: settings.prefs }
+    let app = App {
+        ui, tabs: move tabs, current
+        listing: Listing.empty(), read_id: 0, loading: false, read_ms: 0, refresh_due: false, watch: 0
+        query: "", page: Page {}, start_folder: settings.folder.clone(), closed_groups: 0, closed_sections: settings.closed_sections
+        sorts: settings.sorts.clone(), closed_tabs: [], may_rename: false, downloads: known_folder(DOWNLOADS_FOLDER) ?? "", preview: Preview {}, drop: .None, drag: Drag {}, select_next: [], rename_next: false, renaming: ""
+        places: load_places(settings.pins, settings.prefs), pins: settings.pins.clone(), kinds: Map.new(), icons: Map.new()
+        icons_asked: Set.new(), top_hits: [], tool_hits: [], side_hits: [], hot: .None, address_open: false, search_open: false
+        selected: 0, selected_bytes: 0, can_paste: false, scroll: ScrollInfo {}, grab: -1, cut: Point {}, side_scroll: 0, side_height: 0, width: 0, height: 0
+    }
+    let state = std.hot.box_new<App>(move app)
+    let _ = Win.set_window_long(h, GWLP_USERDATA, state.to_i64())
+    let _ = Win.set_window_long(list, GWLP_USERDATA, Win.get_window_long(list, GWLP_WNDPROC))
+    let _ = Win.set_window_proc(list, GWLP_WNDPROC, Procs.list_proc())
+    dress(h)
+    let scaled = Ui { dpi: Win.get_dpi_for_window(h) }
+    show_sort(ui_of(h), .Name, false)
+    // Sized twice: the frame's thickness is only known by asking.
+    let keep = settings.prefs.on(P_KEEP_SIZE)
+    let width = scaled.px(if keep { settings.width } else { DEFAULT_WIDTH })
+    let height = scaled.px(if keep { settings.height } else { DEFAULT_HEIGHT })
+    // SWP_FRAMECHANGED makes Windows ask again how thick the frame is.
+    let _ = Win.set_window_pos(h, 0, 0, 0, width, height, 0x36)
+    let inside = client(h)
+    let _ = Win.set_window_pos(h, 0, 0, 0, width * 2 - inside.right, height * 2 - inside.bottom, 0x16)
+    on_size(h)
+    accept_drops(h)
+    if take(h) is .Some(a) {
+        let b = move a
+        show_tab(h, move b, "")
+    }
+    let _ = Win.show_window(h, if keep && settings.maximized { 3 } else { 5 })
+    focus_files(h)
+    pump(h)
+}
+
+fn pump(h: u64) -> u8 needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let m = Msg {}
+    loop {
+        let watch = std.hot.try_with_box<App, u64>(state_of(h), { a => a.watch }) ?? 0
+        let woke = if watch != 0 {
+            let one = watch
+            Win.msg_wait_one(1, mut one, std.u32.MAX, 0x4FF, 4)
+        } else {
+            Win.msg_wait(0, 0, std.u32.MAX, 0x4FF, 4)
+        }
+        if watch != 0 && woke == 0 {
+            let _ = Win.find_next_change(watch)
+            refresh_soon(h)
+        }
+        while Win.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            if m.message == 0x12 { return 0 }
+            if on_key(h, m) { continue }
+            let _ = Win.translate_message(m)
+            let _ = Win.dispatch_message(m)
+        }
+    }
+}

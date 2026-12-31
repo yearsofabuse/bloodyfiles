@@ -1,0 +1,609 @@
+/// Every Win32 struct and function bloodyfiles uses, and small wrappers over them.
+/// Window, GDI and kernel handles are plain `u64`s.
+namespace bloodyfiles
+
+@repr(C)
+@derive(Copy)
+pub struct WndClassExW {
+    cb_size: u32
+    style: u32
+    wnd_proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    cls_extra: i32
+    wnd_extra: i32
+    instance: u64
+    icon: u64
+    cursor: u64
+    background: u64
+    menu_name: u64
+    class_name: std.ffi.MutPtr<u16>
+    icon_sm: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Msg {
+    hwnd: u64 = 0
+    message: u32 = 0
+    wparam: u64 = 0
+    lparam: i64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    private_: u32 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@repr(C)
+@derive(Copy)
+pub struct Point { x: i32 = 0, y: i32 = 0 }
+
+@repr(C)
+@derive(Copy)
+pub struct PaintStruct {
+    hdc: u64 = 0
+    erase: i32 = 0
+    rect: Rect = Rect {}
+    restore: i32 = 0
+    inc_update: i32 = 0
+    reserved: [u8; 32] = [0; 32]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct NmHdr { from: u64, id: u64, code: u32 }
+
+@repr(C)
+@derive(Copy)
+pub struct NmListView {
+    hdr: NmHdr
+    item: i32
+    sub_item: i32
+    new_state: u32
+    old_state: u32
+    changed: u32
+    x: i32
+    y: i32
+    lparam: i64
+}
+
+/// `SCROLLINFO`, counted in rows for the list.
+@repr(C)
+@derive(Copy, Eq)
+pub struct ScrollInfo { size: u32 = 28, mask: u32 = 0x17, min: i32 = 0, max: i32 = 0, page: u32 = 0, pos: i32 = 0, track: i32 = 0 }
+
+/// `NMHEADERW`
+@repr(C)
+@derive(Copy)
+pub struct NmHeader { hdr: NmHdr, item: i32, button: i32, info: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct NmCacheHint { hdr: NmHdr, from: i32, to: i32 }
+
+@repr(C)
+@derive(Copy)
+pub struct LvFindInfoW {
+    flags: u32
+    text: std.ffi.Ptr<u16>
+    lparam: i64
+    x: i32
+    y: i32
+    direction: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct NmFindItem { hdr: NmHdr, start: i32, info: LvFindInfoW }
+
+/// `NMCUSTOMDRAW`, which the column header sends.
+@repr(C)
+@derive(Copy)
+pub struct NmCustomDraw {
+    hdr: NmHdr
+    stage: u32
+    hdc: u64
+    rect: Rect
+    item: u64
+    state: u32
+    lparam: i64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct LvItemW {
+    mask: u32 = 0
+    item: i32 = 0
+    sub_item: i32 = 0
+    state: u32 = 0
+    state_mask: u32 = 0
+    text: std.ffi.MutPtr<u16>
+    text_max: i32 = 0
+    image: i32 = 0
+    lparam: i64 = 0
+    indent: i32 = 0
+    group_id: i32 = 0
+    columns: u32 = 0
+    pu_columns: u64 = 0
+    pi_col_fmt: u64 = 0
+    group: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct NmDispInfo { hdr: NmHdr, item: LvItemW }
+
+@repr(C)
+@derive(Copy)
+pub struct LvColumnW {
+    mask: u32
+    fmt: i32
+    cx: i32
+    text: std.ffi.MutPtr<u16>
+    text_max: i32 = 0
+    sub_item: i32 = 0
+    image: i32 = 0
+    order: i32 = 0
+    cx_min: i32 = 0
+    cx_default: i32 = 0
+    cx_ideal: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct HdItemW {
+    mask: u32
+    cxy: i32
+    text: std.ffi.MutPtr<u16>
+    bitmap: u64
+    text_max: i32
+    fmt: i32
+    lparam: i64
+    image: i32
+    order: i32
+    kind: u32
+    filter: u64
+    state: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ActCtxW {
+    cb_size: u32
+    flags: u32
+    source: std.ffi.MutPtr<u16>
+    arch: u16
+    lang: u16
+    dir: std.ffi.MutPtr<u16>
+    resource: u64
+    app_name: u64
+    module: u64
+}
+
+@repr(C)
+pub struct FindData {
+    attrs: u32 = 0
+    created_lo: u32 = 0
+    created_hi: u32 = 0
+    accessed_lo: u32 = 0
+    accessed_hi: u32 = 0
+    written_lo: u32 = 0
+    written_hi: u32 = 0
+    size_hi: u32 = 0
+    size_lo: u32 = 0
+    reserved0: u32 = 0
+    reserved1: u32 = 0
+    name: [u16; 260] = [0; 260]
+    short_name: [u16; 14] = [0; 14]
+}
+
+@repr(C)
+pub struct ShFileInfoW {
+    icon: u64 = 0
+    index: i32 = 0
+    attrs: u32 = 0
+    display: [u16; 260] = [0; 260]
+    kind: [u16; 80] = [0; 80]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SystemTime {
+    year: u16 = 0
+    month: u16 = 0
+    weekday: u16 = 0
+    day: u16 = 0
+    hour: u16 = 0
+    minute: u16 = 0
+    second: u16 = 0
+    millis: u16 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct StartupInfoW {
+    cb: u32
+    reserved: u64 = 0
+    desktop: u64 = 0
+    title: u64 = 0
+    x: u32 = 0
+    y: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    chars_x: u32 = 0
+    chars_y: u32 = 0
+    fill: u32 = 0
+    flags: u32 = 0
+    show: u16 = 0
+    cb_reserved2: u16 = 0
+    reserved2: u64 = 0
+    std_in: u64 = 0
+    std_out: u64 = 0
+    std_err: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ProcessInfo { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u32 = 0 }
+
+/// `PROCESS_MEMORY_COUNTERS_EX2`
+@repr(C)
+@derive(Copy)
+pub struct MemoryCounters { cb: u32 = 96, faults: u32 = 0, other: [u64; 9] = [0; 9], private_working_set: u64 = 0, shared: u64 = 0 }
+
+/// `TOOLINFOW`: where a tip shows, and what it says.
+@repr(C)
+@derive(Copy)
+pub struct ToolInfo { cb: u32 = 72, flags: u32 = 0, hwnd: u64, id: u64 = 1, area: Rect, inst: u64 = 0, text: std.ffi.Ptr<u16>, lparam: i64 = 0, reserved: u64 = 0 }
+
+@repr(C)
+@derive(Copy)
+pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+pub shareable extern service Win {
+    // Process, memory, threads
+    fn get_module_handle(name: u64) -> u64 = "GetModuleHandleW"
+    fn get_module_file_name(m: u64, @ptr mut buf: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    fn get_system_directory(buf: std.ffi.MutPtr<u16>, n: u32) -> u32 = "GetSystemDirectoryW"
+    fn get_temp_path(n: u32, @ptr mut buf: [u16]) -> u32 = "GetTempPathW"
+    fn get_tick_count() -> u64 = "GetTickCount64"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn memory_info(process: u64, mut m: MemoryCounters, n: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn create_act_ctx(ctx: ActCtxW) -> u64 = "CreateActCtxW"
+    fn activate_act_ctx(ctx: u64, mut cookie: u64) -> i32 = "ActivateActCtx"
+    fn load_library(@ptr name: [u16]) -> u64 = "LoadLibraryW"
+    fn get_proc_by_ordinal(m: u64, ordinal: u64) -> u64 = "GetProcAddress"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, n: u64) -> std.ffi.MutPtr<u16> = "HeapAlloc"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn create_file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn device_control(h: u64, code: u32, @ptr input: [u32], in_bytes: u32, @ptr mut out: [u32], out_bytes: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn create_thread(sec: u64, stack: u64, start: std.ffi.CFn<fn(u64) -> u32>, param: u64, flags: u32, tid: u64) -> u64 = "CreateThread"
+    fn create_process(app: u64, @ptr mut cmd: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, @ptr dir: [u16], si: StartupInfoW, mut pi: ProcessInfo) -> i32 = "CreateProcessW"
+    fn allow_set_foreground(pid: u32) -> i32 = "AllowSetForegroundWindow"
+    fn expand_environment(@ptr src: [u16], @ptr mut dst: [u16], n: u32) -> u32 = "ExpandEnvironmentStringsW"
+    fn msg_wait(n: u32, handle: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    fn msg_wait_one(n: u32, mut handle: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+
+    // Files
+    fn find_first_file(@ptr path: [u16], level: i32, mut data: FindData, search: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn find_next_file(h: u64, mut data: FindData) -> i32 = "FindNextFileW"
+    fn find_close(h: u64) -> i32 = "FindClose"
+    fn find_first_change(@ptr path: [u16], tree: i32, filter: u32) -> u64 = "FindFirstChangeNotificationW"
+    fn find_next_change(h: u64) -> i32 = "FindNextChangeNotification"
+    fn find_close_change(h: u64) -> i32 = "FindCloseChangeNotification"
+    fn wait_one(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn get_file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn create_directory(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW"
+    fn get_logical_drives() -> u32 = "GetLogicalDrives"
+    fn get_drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn get_volume_information(@ptr root: [u16], @ptr mut name: [u16], n: u32, serial: u64, max: u64, flags: u64, fs: u64, fs_n: u32) -> i32 = "GetVolumeInformationW"
+    fn get_disk_free_space(@ptr root: [u16], mut avail: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn file_time_to_system_time(ft: u64, mut st: SystemTime) -> i32 = "FileTimeToSystemTime"
+    fn file_time_ref_to_system_time(mut ft: u64, mut st: SystemTime) -> i32 = "FileTimeToSystemTime"
+    fn to_local_time(tz: u64, utc: SystemTime, mut local: SystemTime) -> i32 = "SystemTimeToTzSpecificLocalTime"
+    fn get_date_format(locale: u64, flags: u32, st: SystemTime, fmt: u64, @ptr mut buf: [u16], n: i32, cal: u64) -> i32 = "GetDateFormatEx"
+    fn get_time_format(locale: u64, flags: u32, st: SystemTime, fmt: u64, @ptr mut buf: [u16], n: i32) -> i32 = "GetTimeFormatEx"
+    fn system_time_as_file_time(mut now: u64) = "GetSystemTimeAsFileTime"
+    fn system_time_to_file_time(st: SystemTime, mut ft: u64) -> i32 = "SystemTimeToFileTime"
+    fn get_locale_info(locale: u64, kind: u32, @ptr mut buf: [u16], n: i32) -> i32 = "GetLocaleInfoEx"
+    fn char_lower_buff(@ptr mut s: [u16], n: u32) -> u32 = "CharLowerBuffW"
+
+    // Registry
+    fn reg_get_dword(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut data: u32, mut size: u32) -> i32 = "RegGetValueW"
+
+    // Windows and messages
+    fn load_cursor(inst: u64, id: u64) -> u64 = "LoadCursorW"
+    fn load_icon(inst: u64, id: u64) -> u64 = "LoadIconW"
+    fn load_image(inst: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, frame: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn set_cursor(c: u64) -> u64 = "SetCursor"
+    fn register_class(c: WndClassExW) -> u16 = "RegisterClassExW"
+    fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(h: u64) -> i32 = "DestroyWindow"
+    fn find_window_after(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn def_window_proc(h: u64, m: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    fn call_window_proc(prev: i64, h: u64, m: u32, w: u64, l: i64) -> i64 = "CallWindowProcW"
+    fn show_window(h: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn is_window_visible(h: u64) -> i32 = "IsWindowVisible"
+    fn get_message(mut m: Msg, h: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn peek_message(mut m: Msg, h: u64, lo: u32, hi: u32, flags: u32) -> i32 = "PeekMessageW"
+    fn translate_message(m: Msg) -> i32 = "TranslateMessage"
+    fn dispatch_message(m: Msg) -> i64 = "DispatchMessageW"
+    fn post_quit_message(code: i32) = "PostQuitMessage"
+    fn post_message(h: u64, m: u32, w: u64, l: i64) -> i32 = "PostMessageW"
+    fn send_message(h: u64, m: u32, w: u64, l: i64) -> i64 = "SendMessageW"
+    fn send_text(h: u64, m: u32, w: u64, @ptr text: [u16]) -> i64 = "SendMessageW"
+    fn send_column(h: u64, m: u32, w: u64, c: LvColumnW) -> i64 = "SendMessageW"
+    fn send_header_item(h: u64, m: u32, w: u64, c: HdItemW) -> i64 = "SendMessageW"
+    fn send_lv_item(h: u64, m: u32, w: u64, c: LvItemW) -> i64 = "SendMessageW"
+    fn send_rect(h: u64, m: u32, w: u64, mut r: Rect) -> i64 = "SendMessageW"
+    fn send_hit(h: u64, m: u32, w: u64, mut t: HitTest) -> i64 = "SendMessageW"
+    fn send_copy(h: u64, m: u32, w: u64, c: CopyData) -> i64 = "SendMessageW"
+    fn send_tool(h: u64, m: u32, w: u64, t: ToolInfo) -> i64 = "SendMessageW"
+    fn send_msg(h: u64, m: u32, w: u64, t: Msg) -> i64 = "SendMessageW"
+    fn get_client_rect(h: u64, mut r: Rect) -> i32 = "GetClientRect"
+    fn get_window_rect(h: u64, mut r: Rect) -> i32 = "GetWindowRect"
+    fn set_window_pos(h: u64, after: u64, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn get_window_long(h: u64, i: i32) -> i64 = "GetWindowLongPtrW"
+    fn set_window_long(h: u64, i: i32, v: i64) -> i64 = "SetWindowLongPtrW"
+    fn set_window_proc(h: u64, i: i32, f: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>) -> i64 = "SetWindowLongPtrW"
+    fn update_window(h: u64) -> i32 = "UpdateWindow"
+    fn window_of_dc(dc: u64) -> u64 = "WindowFromDC"
+    fn get_scroll_info(h: u64, bar: i32, mut s: ScrollInfo) -> i32 = "GetScrollInfo"
+    fn set_window_region(h: u64, shape: u64, redraw: i32) -> i32 = "SetWindowRgn"
+    fn rect_region(left: i32, top: i32, right: i32, bottom: i32) -> u64 = "CreateRectRgn"
+    fn set_capture(h: u64) -> u64 = "SetCapture"
+    fn release_capture() -> i32 = "ReleaseCapture"
+    fn set_window_text(h: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW"
+    fn get_window_text(h: u64, @ptr mut buf: [u16], n: i32) -> i32 = "GetWindowTextW"
+    fn set_focus(h: u64) -> u64 = "SetFocus"
+    fn get_focus() -> u64 = "GetFocus"
+    fn set_foreground_window(h: u64) -> i32 = "SetForegroundWindow"
+    fn get_key_state(k: i32) -> i16 = "GetKeyState"
+    fn set_timer(h: u64, id: u64, ms: u32, f: u64) -> u64 = "SetTimer"
+    fn kill_timer(h: u64, id: u64) -> i32 = "KillTimer"
+    fn invalidate(h: u64, r: Rect, erase: i32) -> i32 = "InvalidateRect"
+    fn invalidate_all(h: u64, r: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn get_cursor_pos(mut p: Point) -> i32 = "GetCursorPos"
+    fn screen_to_client(h: u64, mut p: Point) -> i32 = "ScreenToClient"
+    fn client_to_screen(h: u64, mut p: Point) -> i32 = "ClientToScreen"
+    fn track_leave(t: TrackMouse) -> i32 = "TrackMouseEvent"
+    fn get_dpi_for_window(h: u64) -> u32 = "GetDpiForWindow"
+    fn message_box(h: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
+    fn create_popup_menu() -> u64 = "CreatePopupMenu"
+    fn append_menu(m: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn track_popup_menu(m: u64, flags: u32, x: i32, y: i32, h: u64, params: u64) -> i32 = "TrackPopupMenuEx"
+    fn destroy_menu(m: u64) -> i32 = "DestroyMenu"
+
+    // Clipboard
+    fn open_clipboard(h: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn set_clipboard_data(fmt: u32, mem: u64) -> u64 = "SetClipboardData"
+    fn get_clipboard_data(fmt: u32) -> u64 = "GetClipboardData"
+    fn is_clipboard_format(fmt: u32) -> i32 = "IsClipboardFormatAvailable"
+    fn register_clipboard_format(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn global_alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(h: u64) -> std.ffi.MutPtr<u16> = "GlobalLock"
+    fn global_free(h: u64) -> u64 = "GlobalFree"
+    fn global_unlock(h: u64) -> i32 = "GlobalUnlock"
+    fn drag_query_file(h: u64, i: u32, @ptr mut buf: [u16], n: u32) -> u32 = "DragQueryFileW"
+
+    // Drawing
+    fn begin_paint(h: u64, mut ps: PaintStruct) -> u64 = "BeginPaint"
+    fn end_paint(h: u64, ps: PaintStruct) -> i32 = "EndPaint"
+    fn get_dc(h: u64) -> u64 = "GetDC"
+    fn release_dc(h: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn create_compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn select_object(dc: u64, o: u64) -> u64 = "SelectObject"
+    fn delete_object(o: u64) -> i32 = "DeleteObject"
+    fn bit_blt(dc: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> i32 = "BitBlt"
+    fn stretch_blt(dc: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> i32 = "StretchBlt"
+    fn set_stretch_mode(dc: u64, m: i32) -> i32 = "SetStretchBltMode"
+    fn set_viewport_org(dc: u64, x: i32, y: i32, old: u64) -> i32 = "SetViewportOrgEx"
+
+
+
+    fn get_stock_object(i: i32) -> u64 = "GetStockObject"
+    fn set_dc_brush_color(dc: u64, c: u32) -> u32 = "SetDCBrushColor"
+
+    fn set_text_color(dc: u64, c: u32) -> u32 = "SetTextColor"
+    fn set_bk_color(dc: u64, c: u32) -> u32 = "SetBkColor"
+    fn set_bk_mode(dc: u64, m: i32) -> i32 = "SetBkMode"
+    fn draw_text(dc: u64, @ptr text: [u16], n: i32, mut r: Rect, flags: u32) -> i32 = "DrawTextW"
+    fn create_font(h: i32, w: i32, esc: i32, ori: i32, weight: i32, italic: u32, under: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+
+    // Shell and theme
+    fn sh_get_file_info(@ptr path: [u16], attrs: u32, mut info: ShFileInfoW, cb: u32, flags: u32) -> u64 = "SHGetFileInfoW"
+    fn sh_get_known_folder(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath"
+    fn co_task_mem_free(p: u64) = "CoTaskMemFree"
+    fn co_initialize(reserved: u64, model: u32) -> i32 = "CoInitializeEx"
+    fn co_uninitialize() = "CoUninitialize"
+    fn image_list_create(cx: i32, cy: i32, flags: u32, n: i32, grow: i32) -> u64 = "ImageList_Create"
+    fn image_list_destroy(l: u64) -> i32 = "ImageList_Destroy"
+    fn image_list_size(l: u64, mut cx: i32, mut cy: i32) -> i32 = "ImageList_GetIconSize"
+    fn image_list_draw(l: u64, i: i32, dc: u64, x: i32, y: i32, cx: i32, cy: i32, back: u32, front: u32, style: u32) -> i32 = "ImageList_DrawEx"
+    fn is_zoomed(h: u64) -> i32 = "IsZoomed"
+    fn is_iconic(h: u64) -> i32 = "IsIconic"
+    fn set_window_theme(h: u64, @ptr app: [u16], ids: u64) -> i32 = "SetWindowTheme"
+    fn dwm_set_attribute(h: u64, attr: u32, mut v: u32, n: u32) -> i32 = "DwmSetWindowAttribute"
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TrackMouse { cb: u32, flags: u32, hwnd: u64, hover: u32 }
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+/// NUL-terminated UTF-16 for a Win32 call.
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// The text in a buffer, up to its NUL.
+pub fn from_wide(buf: [u16]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(buf[0..n])
+}
+
+/// A path for a file call: long ones get the `\\?\` prefix that lifts the 260 character limit.
+pub fn wide_path(path: str) -> Vec<u16> {
+    if path.len() < 240 || path.starts_with("\\\\?\\") { return wide(path) }
+    if path.starts_with("\\\\") {
+        let rest = sub(path, 2, path.len())
+        return wide("\\\\?\\UNC\\$rest")
+    }
+    wide("\\\\?\\$path")
+}
+
+/// A wide string that lives as long as the process, for structs that keep a pointer.
+pub fn wide_static(s: str) -> std.ffi.MutPtr<u16> needs { Win, std.Unsafe } {
+    let w = wide(s)
+    let p = Win.heap_alloc(Win.get_process_heap(), 0, w.len() * 2)
+    for i in 0..w.len() { p.write_at(i, w[i]) }
+    p
+}
+
+/// Copies the NUL-terminated string C keeps at `addr`.
+pub fn read_wide_at(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0 { return "" }
+    let p = std.ffi.Ptr.from_raw<u16>(addr)
+    let out: Vec<u16> = []
+    while out.len() < 32768 {
+        let u = p.read_at(out.len())
+        if u == 0 { break }
+        out.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(out)
+}
+
+pub fn window_text(h: u64) -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(32768, 0)
+    let n = Win.get_window_text(h, mut buf, 32768)
+    if n <= 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// `names` in lower case, unit for unit.
+pub fn fold_units(names: Vec<u16>) -> Vec<u16> needs { Win } {
+    let out = names.clone()
+    if out.len() > 0 {
+        let n = out.len().to_u32()
+        let _ = Win.char_lower_buff(mut out, n)
+    }
+    out
+}
+
+pub fn fold_text(s: str) -> Vec<u16> needs { Win } { fold_units(std.utf16.utf8_to_utf16(s)) }
+
+// ---------------------------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------------------------
+
+/// Reads a folder with the call File Explorer's own copy engine uses: no short names, large batches.
+pub fn read_folder(path: str) -> Listing needs { Win } {
+    let l = Listing.empty()
+    l.path = path.clone()
+    let data = FindData {}
+    let pattern = wide_path(join_path(path, "*"))
+    let h = Win.find_first_file(pattern, 1, mut data, 0, 0, 2)
+    if h == std.u64.MAX {
+        let e = Win.get_last_error()
+        // An empty drive has no `.` entry, so "no files" isn't an error.
+        l.error = if e == 2 || e == 18 { 0 } else { e }
+        return l
+    }
+    loop {
+        let dot = data.name[0] == '.' && (data.name[1] == 0 || (data.name[1] == '.' && data.name[2] == 0))
+        if !dot {
+            let size = (data.size_hi.to_u64() << 32) | data.size_lo.to_u64()
+            let time = (data.written_hi.to_u64() << 32) | data.written_lo.to_u64()
+            l.push(data.name, data.attrs, size, time)
+        }
+        if Win.find_next_file(h, mut data) == 0 { break }
+    }
+    let _ = Win.find_close(h)
+    l
+}
+
+pub fn path_attributes(path: str) -> Option<u32> needs { Win } {
+    let a = Win.get_file_attributes(wide_path(path))
+    if a == std.u32.MAX { .None } else { .Some(a) }
+}
+
+pub fn is_folder(path: str) -> bool needs { Win } {
+    match path_attributes(path) {
+        .Some(a) => (a & ATTR_DIR) != 0
+        .None => false
+    }
+}
+
+/// What a Win32 error means, for the ones a file explorer meets.
+pub fn error_text(code: u32) -> str {
+    match code {
+        2 | 3 => "This folder doesn't exist any more."
+        5 => "Windows won't let you open this. You may need administrator rights."
+        21 => "The drive isn't ready. Is a disk inserted?"
+        32 => "Another program is using this file."
+        53 | 67 | 1231 => "The network location can't be reached."
+        80 | 183 => "Something with that name already exists."
+        1326 => "The network location needs a user name and password."
+        _ => "Windows error $code."
+    }
+}
+
+/// `12/31/2026 2:05 PM`, in the user's own format and time zone, or `2026-12-31 14:05` for `iso`.
+pub fn format_time(ticks: u64, iso: bool) -> str needs { Win } {
+    if ticks == 0 { return "" }
+    let utc = SystemTime {}
+    let local = SystemTime {}
+    let t = ticks
+    if Win.file_time_ref_to_system_time(mut t, mut utc) == 0 { return "" }
+    if Win.to_local_time(0, utc, mut local) == 0 { return "" }
+    if iso { return iso_time(local.year.to_u64(), local.month.to_u64(), local.day.to_u64(), local.hour.to_u64(), local.minute.to_u64()) }
+    let d: Vec<u16> = Vec.filled(80, 0)
+    let c: Vec<u16> = Vec.filled(80, 0)
+    let _ = Win.get_date_format(0, 1, local, 0, mut d, 80, 0)
+    let _ = Win.get_time_format(0, 2, local, 0, mut c, 80)
+    let date = from_wide(d)
+    let clock = from_wide(c)
+    "$date $clock"
+}
+
+pub fn known_folder(id: Guid) -> Option<str> needs { Win, std.Unsafe } {
+    let p: u64 = 0
+    let hr = Win.sh_get_known_folder(id, 0, 0, mut p)
+    let s = if hr == 0 { read_wide_at(p) } else { "" }
+    Win.co_task_mem_free(p)
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+pub fn reg_dword(key: str, name: str, fallback: u32) -> u32 needs { Win } {
+    let v: u32 = 0
+    let n: u32 = 4
+    // HKEY_CURRENT_USER, RRF_RT_REG_DWORD
+    let hr = Win.reg_get_dword(0xFFFF_FFFF_8000_0001, wide(key), wide(name), 0x10, 0, mut v, mut n)
+    if hr == 0 { v } else { fallback }
+}
+
+pub fn exe_path() -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(32768, 0)
+    let n = Win.get_module_file_name(0, mut buf, 32768)
+    std.utf16.utf16_to_utf8_lossy(buf[0..n.to_u64()])
+}
+
+pub fn temp_dir() -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    let _ = Win.get_temp_path(1024, mut buf)
+    from_wide(buf)
+}

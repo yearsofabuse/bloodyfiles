@@ -1,0 +1,347 @@
+/// bloodyfiles' own drawing: smooth shapes, text and icons on a picture with real transparency, so
+/// Windows' blurred glass shows through. Colours are 0xAARRGGBB.
+namespace bloodyfiles
+
+@repr(C)
+@derive(Copy)
+pub struct BitmapInfo {
+    size: u32 = 40
+    width: i32
+    /// Negative: the top row comes first.
+    height: i32
+    planes: u16 = 1
+    bits: u16 = 32
+    compression: u32 = 0
+    image_size: u32 = 0
+    x_per_metre: i32 = 0
+    y_per_metre: i32 = 0
+    used: u32 = 0
+    important: u32 = 0
+    colors: u32 = 0
+}
+
+/// `DTTOPTS`
+@repr(C)
+@derive(Copy)
+pub struct TextOptions {
+    size: u32
+    flags: u32
+    color: u32
+    border: u32 = 0
+    shadow: u32 = 0
+    shadow_kind: i32 = 0
+    shadow_at: Point = Point {}
+    border_size: i32 = 0
+    font_prop: i32 = 0
+    color_prop: i32 = 0
+    state: i32 = 0
+    overlay: i32 = 0
+    glow: i32 = 0
+    callback: u64 = 0
+    lparam: i64 = 0
+}
+
+pub shareable extern service Gfx {
+    fn create_dib(dc: u64, info: BitmapInfo, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn open_theme(h: u64, @ptr class: [u16]) -> u64 = "OpenThemeData"
+    fn close_theme(t: u64) -> i32 = "CloseThemeData"
+    fn draw_theme_text(t: u64, dc: u64, part: i32, state: i32, @ptr text: [u16], n: i32, flags: u32, mut r: Rect, o: TextOptions) -> i32 = "DrawThemeTextEx"
+    fn alpha_blend(dc: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32) -> i32 = "GdiAlphaBlend"
+    fn gdi_flush() -> i32 = "GdiFlush"
+    fn extend_frame(h: u64, margins: Rect) -> i32 = "DwmExtendFrameIntoClientArea"
+    fn dwm_proc(h: u64, m: u32, w: u64, l: i64, mut r: i64) -> i32 = "DwmDefWindowProc"
+    fn dwm_get_rect(h: u64, attr: u32, mut r: Rect, n: u32) -> i32 = "DwmGetWindowAttribute"
+    fn set_layered(h: u64, key: u32, alpha: u32, flags: u32) -> i32 = "SetLayeredWindowAttributes"
+    fn metric(i: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi"
+}
+
+/// A drawing surface for one area of a window, in that window's coordinates. It starts out fully
+/// see-through, and `close` copies it over in one go, so nothing flickers.
+@derive(Copy)
+pub struct Canvas { target: u64, dc: u64, bitmap: u64, old: u64, bits: std.ffi.MutPtr<u32>, area: Rect, theme: u64 }
+
+pub fn Canvas.open(target: u64, area: Rect, theme: u64) -> Canvas needs { Win, Gfx, std.Unsafe } {
+    let dc = Win.create_compatible_dc(target)
+    let at: u64 = 0
+    let bitmap = Gfx.create_dib(dc, BitmapInfo { width: area.width(), height: -area.height() }, 0, mut at, 0, 0)
+    let old = Win.select_object(dc, bitmap)
+    let _ = Win.set_viewport_org(dc, -area.left, -area.top, 0)
+    let _ = Win.set_bk_mode(dc, 1)
+    Canvas { target, dc, bitmap, old, bits: std.ffi.MutPtr.from_raw<u32>(at), area, theme }
+}
+
+pub fn Canvas.close(v: Canvas) needs { Win } {
+    let r = v.area
+    let _ = Win.bit_blt(v.target, r.left, r.top, r.width(), r.height(), v.dc, r.left, r.top, 0x00CC_0020)
+    v.discard()
+}
+
+/// Closes it without copying anything.
+pub fn Canvas.discard(v: Canvas) needs { Win } {
+    let _ = Win.select_object(v.dc, v.old)
+    let _ = Win.delete_object(v.bitmap)
+    let _ = Win.delete_dc(v.dc)
+}
+
+pub fn Rect.width(r: Rect) -> i32 { r.right - r.left }
+pub fn Rect.height(r: Rect) -> i32 { r.bottom - r.top }
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
+
+pub fn Rect.inset(r: Rect, x: i32, y: i32) -> Rect {
+    Rect { left: r.left + x, top: r.top + y, right: r.right - x, bottom: r.bottom - y }
+}
+
+/// The part of `r` inside `s`. It's empty when they don't touch.
+pub fn Rect.within(r: Rect, s: Rect) -> Rect {
+    Rect { left: larger(r.left, s.left), top: larger(r.top, s.top), right: smaller(r.right, s.right), bottom: smaller(r.bottom, s.bottom) }
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool { r.right <= r.left || r.bottom <= r.top }
+
+/// A box of this size in the middle of `r`.
+pub fn Rect.middle(r: Rect, w: i32, h: i32) -> Rect {
+    let left = r.left + (r.width() - w) / 2
+    let top = r.top + (r.height() - h) / 2
+    Rect { left, top, right: left + w, bottom: top + h }
+}
+
+pub fn larger(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+pub fn smaller(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+/// Multiplies the colour by its own opacity, which is how the screen wants it.
+pub fn premultiplied(c: u32) -> u32 {
+    let a = c >> 24
+    let r = ((c >> 16) & 0xFF) * a / 255
+    let g = ((c >> 8) & 0xFF) * a / 255
+    let b = (c & 0xFF) * a / 255
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// `over`, already premultiplied, on top of `under`.
+pub fn blend(under: u32, over: u32) -> u32 {
+    let left = 255 - (over >> 24)
+    if left == 0 { return over }
+    // 255 becomes 256, so a pixel that keeps everything really does.
+    let keep = left + (left >> 7)
+    let rb = ((under & 0x00FF_00FF) * keep + 0x0080_0080) >> 8
+    let ag = ((under >> 8) & 0x00FF_00FF) * keep + 0x0080_0080
+    over + ((rb & 0x00FF_00FF) | (ag & 0xFF00_FF00))
+}
+
+/// The same colour, `part` out of 256 as strong.
+fn weaker(c: u32, part: u32) -> u32 {
+    let rb = (((c & 0x00FF_00FF) * part) >> 8) & 0x00FF_00FF
+    let ag = (((c >> 8) & 0x00FF_00FF) * part) & 0xFF00_FF00
+    rb | ag
+}
+
+/// 0xAARRGGBB to GDI's 0x00BBGGRR.
+pub fn colorref(c: u32) -> u32 { ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF) }
+
+/// Clears the part around `corner`, going softly from nothing right beside it to `c` at `reach`.
+pub fn Canvas.clear_around(v: Canvas, corner: Rect, reach: i32, c: u32) needs { Gfx, std.Unsafe } {
+    let _ = Gfx.gdi_flush()
+    let to = Rect { left: corner.left - reach, top: corner.top, right: corner.right, bottom: corner.bottom + reach }.within(v.area)
+    let most = (c >> 24).to_f32()
+    for y in to.top..to.bottom {
+        let row = (y - v.area.top) * v.area.width() - v.area.left
+        let down = larger(y - corner.bottom, 0).to_f32()
+        for x in to.left..to.right {
+            let side = larger(corner.left - x, 0).to_f32()
+            let far = std.f32.min(std.f32.sqrt(down * down + side * side) / reach.to_f32(), 1.0)
+            let a = (most * far * far * (3.0 - 2.0 * far)).to_u32()
+            v.bits.write_at((row + x).to_u64(), premultiplied(a << 24 | (c & 0xFF_FFFF)))
+        }
+    }
+}
+
+/// Replaces everything in `r`, transparency included.
+pub fn Canvas.clear(v: Canvas, r: Rect, c: u32) needs { Gfx, std.Unsafe } {
+    let _ = Gfx.gdi_flush()
+    let to = r.within(v.area)
+    let p = premultiplied(c)
+    for y in to.top..to.bottom {
+        let row = (y - v.area.top) * v.area.width() - v.area.left
+        for x in to.left..to.right { v.bits.write_at((row + x).to_u64(), p) }
+    }
+}
+
+pub fn Canvas.fill(v: Canvas, r: Rect, c: u32) needs { Gfx, std.Unsafe } { v.shape(r, 0, c, 0) }
+
+/// A smooth rounded rectangle with a one pixel border. Either colour can be 0 for none.
+pub fn Canvas.shape(v: Canvas, r: Rect, radius: i32, inside: u32, border: u32) needs { Gfx, std.Unsafe } {
+    let to = r.within(v.area)
+    if to.is_empty() { return }
+    let _ = Gfx.gdi_flush()
+    let rad = smaller(radius, smaller(r.width(), r.height()) / 2)
+    let body = premultiplied(inside)
+    let edge = if border == 0 { body } else { premultiplied(border) }
+    let w = v.area.width()
+    for y in to.top..to.bottom {
+        let row = (y - v.area.top) * w - v.area.left
+        let near_end = y < r.top + rad || y >= r.bottom - rad
+        let end = y == r.top || y == r.bottom - 1
+        for x in to.left..to.right {
+            let at = (row + x).to_u64()
+            let c: u32 = if near_end && (x < r.left + rad || x >= r.right - rad) {
+                // Twice the distance from this pixel's middle to the corner's centre.
+                let cx = if x < r.left + rad { r.left + rad } else { r.right - rad }
+                let cy = if y < r.top + rad { r.top + rad } else { r.bottom - rad }
+                let dx = (2 * (x - cx) + 1).to_f32()
+                let dy = (2 * (y - cy) + 1).to_f32()
+                let far = std.f32.sqrt(dx * dx + dy * dy) / 2.0
+                let outer = coverage(rad.to_f32() - far)
+                let inner = coverage(rad.to_f32() - 1.0 - far)
+                weaker(edge, outer - inner) + weaker(body, inner)
+            } else if end || x == r.left || x == r.right - 1 {
+                edge
+            } else {
+                body
+            }
+            if c != 0 { v.bits.write_at(at, blend(v.bits.read_at(at), c)) }
+        }
+    }
+}
+
+/// A strip with every hue in it, from red round to red.
+pub fn Canvas.hues(v: Canvas, r: Rect, radius: i32) needs { Gfx, std.Unsafe } {
+    let to = r.within(v.area)
+    if to.is_empty() { return }
+    let _ = Gfx.gdi_flush()
+    let rad = smaller(radius, r.height() / 2)
+    let w = v.area.width()
+    for x in to.left..to.right {
+        let c = from_hsl((x - r.left).to_f32() * 360.0 / r.width().to_f32(), 0.85, 0.62)
+        for y in to.top..to.bottom {
+            let part: u32 = 256
+            if (x < r.left + rad || x >= r.right - rad) && (y < r.top + rad || y >= r.bottom - rad) {
+                let cx = if x < r.left + rad { r.left + rad } else { r.right - rad }
+                let cy = if y < r.top + rad { r.top + rad } else { r.bottom - rad }
+                let dx = (2 * (x - cx) + 1).to_f32()
+                let dy = (2 * (y - cy) + 1).to_f32()
+                part = coverage(rad.to_f32() - std.f32.sqrt(dx * dx + dy * dy) / 2.0)
+            }
+            let at = ((y - v.area.top) * w + x - v.area.left).to_u64()
+            v.bits.write_at(at, blend(v.bits.read_at(at), weaker(c, part)))
+        }
+    }
+}
+
+/// bloodyfiles' own icon.
+pub fn Canvas.app_icon(v: Canvas, ui: Ui, r: Rect) needs { Win, Gfx, std.Unsafe } {
+    let icon = Win.load_image(Win.get_module_handle(0), 1, 1, r.width(), r.height(), 0)
+    if icon == 0 { return }
+    let spot = Rect { right: r.width(), bottom: r.height() }
+    let own = Canvas.open(v.dc, spot, ui.theme)
+    let _ = Win.draw_icon(own.dc, 0, 0, icon, spot.right, spot.bottom, 0, 0, 3)
+    v.lay(own, r)
+    own.discard()
+    let _ = Win.destroy_icon(icon)
+}
+
+/// How much of a pixel lies inside an edge that's `d` pixels away, out of 256.
+fn coverage(d: f32) -> u32 {
+    let part = d + 0.5
+    if part <= 0.0 { 0 } else if part >= 1.0 { 256 } else { (part * 256.0).to_u32() }
+}
+
+pub const DT_CENTER: u32 = 0x1
+pub const DT_RIGHT: u32 = 0x2
+/// One line, centred vertically, `…` when it doesn't fit, `&` drawn as it is.
+const DT_LINE: u32 = 0x8824
+
+pub fn Canvas.text(v: Canvas, font: u64, s: str, r: Rect, c: u32, flags: u32) needs { Win, Gfx, std.Unsafe } {
+    v.words(font, wide(s), r, c, DT_LINE | flags)
+}
+
+/// Several lines, broken between words. The last one that fits ends in `…`.
+pub fn Canvas.lines(v: Canvas, font: u64, s: str, r: Rect, c: u32, flags: u32) needs { Win, Gfx, std.Unsafe } {
+    v.words(font, wide(s), r, c, 0xA810 | flags)
+}
+
+/// Text as it is in the file, cut off at the bottom, and at the side too unless it's wrapped.
+pub fn Canvas.words_plain(v: Canvas, font: u64, s: str, r: Rect, c: u32, wrap: bool) needs { Win, Gfx, std.Unsafe } {
+    v.words(font, wide(s), r, c, if wrap { 0x2850 } else { 0x840 })
+}
+
+/// The same with every line's number beside it. A wrapped line goes on below its start, not below the number.
+pub fn Canvas.words_numbered(v: Canvas, font: u64, s: str, r: Rect, c: u32, faint: u32, wrap: bool) needs { Win, Gfx, std.Unsafe } {
+    let lines = s.split("\n")
+    let _ = Win.select_object(v.dc, font)
+    let one = Rect {}
+    let pitch = larger(Win.draw_text(v.dc, wide("0"), -1, mut one, 0xC20), 1)
+    let column = one.right * "${lines.len()}".len().to_i32()
+    let left = r.left + column + pitch
+    let y = r.top
+    for i in 0..lines.len() {
+        if y >= r.bottom { break }
+        let tall = pitch
+        if wrap {
+            let _ = Win.select_object(v.dc, font)
+            let box = Rect { right: r.right - left }
+            tall = larger(Win.draw_text(v.dc, wide(lines[i]), -1, mut box, 0x2C50), pitch)
+        }
+        let row = Rect { top: y, bottom: smaller(y + tall, r.bottom), ..r }
+        v.words(font, wide("${i + 1}"), Rect { right: r.left + column, ..row }, faint, 0x802)
+        v.words_plain(font, lines[i].clone(), Rect { left, ..row }, c, wrap)
+        y += tall
+    }
+}
+
+pub fn Canvas.glyph(v: Canvas, font: u64, g: u16, r: Rect, c: u32) needs { Win, Gfx, std.Unsafe } {
+    v.words(font, [g, 0], r, c, 0x825)
+}
+
+fn Canvas.words(v: Canvas, font: u64, units: Vec<u16>, r: Rect, c: u32, flags: u32) needs { Win, Gfx, std.Unsafe } {
+    if r.is_empty() || r.within(v.area).is_empty() { return }
+    let _ = Win.select_object(v.dc, font)
+    let box = r
+    // DTT_TEXTCOLOR and DTT_COMPOSITED: plain GDI text would punch holes in the transparency.
+    let o = TextOptions { size: std.mem.size_of<TextOptions>().to_u32(), flags: 0x2001, color: colorref(c) }
+    let _ = Gfx.draw_theme_text(v.theme, v.dc, 0, 0, units, -1, flags, mut box, o)
+}
+
+pub fn text_width(dc: u64, font: u64, s: str) -> i32 needs { Win } {
+    let _ = Win.select_object(dc, font)
+    let box = Rect {}
+    let _ = Win.draw_text(dc, wide(s), -1, mut box, 0xC20)
+    box.right
+}
+
+/// Draws a premultiplied picture, shrunk or stretched to fill `r`.
+pub fn Canvas.picture(v: Canvas, bitmap: u64, w: i32, h: i32, r: Rect) needs { Win, Gfx } {
+    if bitmap == 0 { return }
+    let dc = Win.create_compatible_dc(v.dc)
+    let old = Win.select_object(dc, bitmap)
+    let _ = Gfx.alpha_blend(v.dc, r.left, r.top, r.width(), r.height(), dc, 0, 0, w, h, 0x01FF_0000)
+    let _ = Win.select_object(dc, old)
+    let _ = Win.delete_dc(dc)
+}
+
+/// Puts a small canvas on top of this one, with its corner at `r`'s.
+pub fn Canvas.lay(v: Canvas, top: Canvas, r: Rect) needs { Gfx, std.Unsafe } {
+    let _ = Gfx.gdi_flush()
+    let w = top.area.width()
+    let to = Rect { left: r.left, top: r.top, right: r.left + w, bottom: r.top + top.area.height() }
+    // Old icons have no opacity at all, only a shape: any colour counts as solid.
+    let old = true
+    for i in 0..(w * top.area.height()).to_u64() {
+        if (top.bits.read_at(i) >> 24) != 0 {
+            old = false
+            break
+        }
+    }
+    let part = to.within(v.area)
+    for y in part.top..part.bottom {
+        for x in part.left..part.right {
+            let c = top.bits.read_at(((y - to.top) * w + x - to.left).to_u64())
+            if c == 0 { continue }
+            if old { c = c | 0xFF00_0000 }
+            let at = ((y - v.area.top) * v.area.width() + x - v.area.left).to_u64()
+            v.bits.write_at(at, blend(v.bits.read_at(at), c))
+        }
+    }
+}
+
+pub fn overlaps(a: Rect, b: Rect) -> bool { !a.within(b).is_empty() }

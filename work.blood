@@ -1,0 +1,150 @@
+/// Background threads. Each gets one boxed job, and posts one boxed answer to the window, so the
+/// window never waits for a disk or a network drive.
+namespace bloodyfiles
+
+pub const WM_LISTED: u32 = 0x8001
+pub const WM_STEM: u32 = 0x8002
+pub const WM_ICONS: u32 = 0x8003
+/// The helper process posts this when its job is done.
+pub const WM_JOB_DONE: u32 = 0x8004
+/// The folder changed while the window was taking over the watch. wparam is the read's id.
+pub const WM_CHANGED: u32 = 0x8005
+pub const WM_TEXT: u32 = 0x8006
+/// A column's edge was dragged.
+pub const WM_FIT: u32 = 0x8007
+/// Another window changed the settings.
+pub const WM_PREFS: u32 = 0x8008
+/// The column titles were right-clicked.
+pub const WM_COLUMNS: u32 = 0x8009
+/// A row was clicked with the middle button.
+pub const WM_MIDDLE: u32 = 0x800A
+
+pub struct ListJob {
+    hwnd: u64
+    id: u64
+    path: str
+    rules: Rules
+    query: str
+    /// Where the date groups start, or nothing.
+    bounds: Vec<u64>
+    watch: bool
+}
+
+pub struct ListDone { id: u64, listing: Listing, watch: bool, ms: u64, rules: Rules, query: str, grouped: bool }
+
+pub struct IconJob { hwnd: u64, dir: str, names: Vec<str> }
+
+pub struct IconsDone { dir: str, icons: Vec<(str, i32)> }
+
+pub struct TextJob { hwnd: u64, id: u64, path: str }
+pub struct TextDone { id: u64, text: str }
+
+/// `COPYDATASTRUCT`
+@repr(C)
+@derive(Copy)
+pub struct CopyData { id: u64, size: u32, data: std.ffi.MutPtr<u32> }
+
+pub shareable extern service Threads {
+    @c_symbol("bf_list_thread")
+    fn list_thread() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bf_icon_thread")
+    fn icon_thread() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bf_text_thread")
+    fn text_thread() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+/// Reads the first lines of a text file for the preview pane.
+@c_fn("bf_text_thread")
+pub fn text_thread(param: u64) -> u32 {
+    let .Some(job) = std.hot.try_box_into_inner<TextJob>(param) else { return 1 }
+    provide { Win } {
+        // GENERIC_READ, sharing everything: a preview must never get in another program's way.
+        let file = Win.create_file(wide_path(job.path), 0x8000_0000, 7, 0, 3, 0, 0)
+        if file == std.u64.MAX { return 1 }
+        let buf: Vec<u8> = Vec.filled(8192, 0)
+        let got: u32 = 0
+        let _ = Win.read_file(file, mut buf, 8192, mut got, 0)
+        let _ = Win.close_handle(file)
+        let done = std.hot.box_new_shared<TextDone>(TextDone { id: job.id, text: preview_text(buf[0..got.to_u64()]) })
+        if Win.post_message(job.hwnd, WM_TEXT, done, 0) == 0 { let _ = std.hot.try_box_drop<TextDone>(done) }
+    }
+    0
+}
+
+@c_fn("bf_list_thread")
+pub fn list_thread(param: u64) -> u32 {
+    let .Some(job) = std.hot.try_box_into_inner<ListJob>(param) else { return 1 }
+    provide { Win } { list_in_background(move job) }
+    0
+}
+
+fn list_in_background(move job: ListJob) needs { Win } {
+    let started = Win.get_tick_count()
+    // Watching starts before reading, so a change made meanwhile isn't missed. This watch can't be
+    // handed to the window: Windows cancels it, which looks like a change, when this thread ends.
+    let watch = if job.watch && !can_unplug(job.path) { watch_folder(job.path) } else { 0 }
+    let listing = read_folder(job.path)
+    let fold = fold_units(listing.names)
+    listing.arrange(fold, job.rules, fold_text(job.query), job.bounds)
+    let ms = Win.get_tick_count() - started
+    let hwnd = job.hwnd
+    let done = std.hot.box_new_shared<ListDone>(ListDone {
+        id: job.id, listing: move listing, watch: watch != 0, ms, rules: job.rules
+        query: job.query.clone(), grouped: job.bounds.len() > 0
+    })
+    let sent = Win.post_message(hwnd, WM_LISTED, done, 0) != 0
+    if !sent { let _ = std.hot.try_box_drop<ListDone>(done) }
+    if watch != 0 {
+        // The window starts its own watch when it gets the listing. This one covers the gap.
+        if sent && Win.wait_one(watch, 1000) == 0 { let _ = Win.post_message(hwnd, WM_CHANGED, job.id, 0) }
+        let _ = Win.find_close_change(watch)
+    }
+}
+
+/// True for a drive on USB, FireWire or a card reader. Windows calls many of those fixed disks, but
+/// won't eject one while any folder on it is being watched.
+fn can_unplug(path: str) -> bool needs { Win } {
+    let disk = Win.create_file(wide("\\\\.\\${sub(path, 0, 2)}"), 0, 3, 0, 3, 0, 0)
+    if disk == std.u64.MAX { return false }
+    // IOCTL_STORAGE_QUERY_PROPERTY answers a STORAGE_DEVICE_DESCRIPTOR. Its eighth word is the bus.
+    let ask: Vec<u32> = [0, 0, 0]
+    let answer: Vec<u32> = Vec.filled(256, 0)
+    let got: u32 = 0
+    let ok = Win.device_control(disk, 0x2D1400, ask, 12, mut answer, 1024, mut got, 0) != 0
+    let _ = Win.close_handle(disk)
+    let bus = answer[7]
+    ok && got >= 32 && (bus == 4 || bus == 7 || bus == 12 || bus == 13)
+}
+
+/// A handle that's signalled when something in the folder changes, or 0. It lives only as long as
+/// the thread that calls this.
+pub fn watch_folder(path: str) -> u64 needs { Win } {
+    let watch = Win.find_first_change(wide_path(path), 0, 0x1F)
+    if watch == std.u64.MAX { 0 } else { watch }
+}
+
+@c_fn("bf_icon_thread")
+pub fn icon_thread(param: u64) -> u32 {
+    let .Some(job) = std.hot.try_box_into_inner<IconJob>(param) else { return 1 }
+    provide { Win } {
+        let _ = Win.co_initialize(0, 2)
+        let icons: Vec<(str, i32)> = []
+        for n in job.names {
+            let info = ShFileInfoW {}
+            if Win.sh_get_file_info(wide(join_path(job.dir, n)), 0, mut info, 696, 0x4001) != 0 {
+                icons.push((n.clone(), info.index))
+            }
+        }
+        Win.co_uninitialize()
+        let done = std.hot.box_new_shared<IconsDone>(IconsDone { dir: job.dir.clone(), icons: move icons })
+        if Win.post_message(job.hwnd, WM_ICONS, done, 0) == 0 {
+            let _ = std.hot.try_box_drop<IconsDone>(done)
+        }
+    }
+    0
+}
+
+pub fn start_thread(f: std.ffi.CFn<fn(u64) -> u32>, param: u64) needs { Win } {
+    let t = Win.create_thread(0, 0, f, param, 0, 0)
+    if t != 0 { let _ = Win.close_handle(t) }
+}

@@ -1,0 +1,456 @@
+/// Shell work that runs in a short-lived helper process (`bloodyfiles.exe --job FILE`): copying,
+/// moving, deleting, opening files and the full right-click menu. These calls load other programs'
+/// shell extensions, so a separate process keeps their memory, hangs and crashes out of the window,
+/// and a copy carries on when the window closes.
+namespace bloodyfiles
+
+pub struct Job {
+    /// copy, move, paste-move, recycle, delete, open, terminal, bin, thumb, pick, menu or properties
+    verb: str
+    /// The destination folder, or `x,y` for `menu`.
+    arg: str
+    paths: Vec<str>
+}
+
+pub fn Job.encode(j: Job) -> str {
+    let out = "${j.verb}\n${j.arg}\n"
+    for p in j.paths {
+        out.push(p)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn Job.decode(text: str) -> Option<Job> {
+    let lines = text.split("\n")
+    if lines.len() < 3 { return .None }
+    let paths: Vec<str> = []
+    for i in 2..lines.len() {
+        if !lines[i].is_empty() { paths.push(lines[i].clone()) }
+    }
+    .Some(Job { verb: lines[0].clone(), arg: lines[1].clone(), paths })
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ExecInfo {
+    cb: u32
+    mask: u32
+    hwnd: u64 = 0
+    verb: u64 = 0
+    file: u64 = 0
+    params: u64 = 0
+    dir: u64 = 0
+    show: i32 = 1
+    inst: u64 = 0
+    id_list: u64 = 0
+    class: u64 = 0
+    key: u64 = 0
+    hot_key: u32 = 0
+    icon: u64 = 0
+    process: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct InvokeInfo {
+    cb: u32
+    mask: u32
+    hwnd: u64
+    verb: u64
+    params: u64 = 0
+    dir: u64 = 0
+    show: i32 = 1
+    hot_key: u32 = 0
+    icon: u64 = 0
+    title: u64 = 0
+    verb_w: u64
+    params_w: u64 = 0
+    dir_w: u64 = 0
+    title_w: u64 = 0
+    at: Point
+}
+
+/// `BITMAP`
+@repr(C)
+@derive(Copy)
+pub struct BitmapFacts { kind: i32 = 0, width: i32 = 0, height: i32 = 0, stride: i32 = 0, planes: u16 = 0, bits: u16 = 0, at: u64 = 0 }
+
+pub shareable extern service Shell {
+    fn ole_initialize(reserved: u64) -> i32 = "OleInitialize"
+    fn ole_flush_clipboard() -> i32 = "OleFlushClipboard"
+    fn ole_uninitialize() = "OleUninitialize"
+    fn co_create_instance(clsid: Guid, outer: u64, ctx: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn create_item(@ptr path: [u16], bind: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromParsingName"
+    fn parse_name(@ptr name: [u16], bind: u64, mut pidl: u64, wanted: u32, got: u64) -> i32 = "SHParseDisplayName"
+    fn bind_to_parent(pidl: u64, iid: Guid, mut folder: u64, mut last: u64) -> i32 = "SHBindToParent"
+    fn bind_to_object(parent: u64, pidl: u64, bind: u64, iid: Guid, mut out: u64) -> i32 = "SHBindToObject"
+    fn last_id(pidl: u64) -> u64 = "ILFindLastID"
+    fn create_data(folder: u64, n: u32, @ptr items: [u64], inner: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateDataObject"
+    fn do_drag(h: u64, data: u64, source: u64, allowed: u32, mut effect: u32) -> i32 = "SHDoDragDrop"
+    fn register_drop(h: u64, target: u64) -> i32 = "RegisterDragDrop"
+    fn release_medium(mut m: StgMedium) = "ReleaseStgMedium"
+    fn get_bitmap(bitmap: u64, n: i32, mut out: BitmapFacts) -> i32 = "GetObjectW"
+    fn get_pixels(dc: u64, bitmap: u64, first: u32, lines: u32, to: u64, mut info: BitmapInfo, usage: u32) -> i32 = "GetDIBits"
+    fn execute(mut info: ExecInfo) -> i32 = "ShellExecuteExW"
+    fn create_thread_ref(count: std.ffi.MutPtr<i32>, mut out: u64) -> i32 = "SHCreateThreadRef"
+    fn set_process_ref(unknown: u64) = "SHSetInstanceExplorer"
+    fn heap_alloc_i32(heap: u64, flags: u32, n: u64) -> std.ffi.MutPtr<i32> = "HeapAlloc"
+}
+
+/// COM methods, called through the object's own table.
+pub shareable extern service Com {
+    @indirect fn release(f: u64, this: u64) -> u32
+    @indirect fn query(f: u64, this: u64, iid: Guid, mut out: u64) -> i32
+    @indirect fn plain(f: u64, this: u64) -> i32
+    @indirect fn set_flags(f: u64, this: u64, flags: u32) -> i32
+    @indirect fn transfer(f: u64, this: u64, item: u64, dest: u64, name: u64, sink: u64) -> i32
+    @indirect fn remove(f: u64, this: u64, item: u64, sink: u64) -> i32
+    @indirect fn ui_object(f: u64, this: u64, hwnd: u64, n: u32, @ptr items: [u64], iid: Guid, reserved: u64, mut out: u64) -> i32
+    @indirect fn view_object(f: u64, this: u64, hwnd: u64, iid: Guid, mut out: u64) -> i32
+    @indirect fn fill_menu(f: u64, this: u64, menu: u64, index: u32, first: u32, last: u32, flags: u32) -> i32
+    @indirect fn invoke(f: u64, this: u64, info: InvokeInfo) -> i32
+    @indirect fn menu_message(f: u64, this: u64, m: u32, w: u64, l: i64, mut r: i64) -> i32
+    @indirect fn get_data(f: u64, this: u64, format: FormatEtc, mut out: StgMedium) -> i32
+    @indirect fn query_data(f: u64, this: u64, format: FormatEtc) -> i32
+    @indirect fn set_data(f: u64, this: u64, format: FormatEtc, medium: StgMedium, release: i32) -> i32
+    @indirect fn picture_enter(f: u64, this: u64, hwnd: u64, data: u64, at: Point, effect: u32) -> i32
+    @indirect fn picture_over(f: u64, this: u64, at: Point, effect: u32) -> i32
+    @indirect fn picture_drop(f: u64, this: u64, data: u64, at: Point, effect: u32) -> i32
+    @indirect fn target_drop(f: u64, this: u64, data: u64, keys: u32, at: u64, mut effect: u32) -> i32
+    @indirect fn get_image(f: u64, this: u64, size: u64, flags: u32, mut bitmap: u64) -> i32
+    @indirect fn set_app_mode(f: u64, mode: i32) -> i32
+    @indirect fn call(f: u64)
+    @indirect fn show(f: u64, this: u64, owner: u64) -> i32
+    @indirect fn set_object(f: u64, this: u64, item: u64) -> i32
+    @indirect fn set_text(f: u64, this: u64, @ptr text: [u16]) -> i32
+    @indirect fn get_object(f: u64, this: u64, mut out: u64) -> i32
+    @indirect fn get_name(f: u64, this: u64, kind: u32, mut out: u64) -> i32
+}
+
+shareable extern service ShellCallbacks {
+    @c_symbol("bf_menu_proc")
+    fn menu_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+const CLSID_FILE_OPERATION: Guid = Guid { a: 0x3AD05575, b: 0x8857, c: 0x4850, d: [0x92, 0x77, 0x11, 0xB8, 0x5B, 0xDB, 0x8E, 0x09] }
+const IID_FILE_OPERATION: Guid = Guid { a: 0x947AAB5F, b: 0x0A5C, c: 0x4C13, d: [0xB4, 0xD6, 0x4B, 0xF7, 0x83, 0x6F, 0xC9, 0xF8] }
+const IID_SHELL_ITEM: Guid = Guid { a: 0x43826D1E, b: 0xE718, c: 0x42EE, d: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE] }
+const IID_IMAGE_FACTORY: Guid = Guid { a: 0xBCC18B79, b: 0xBA16, c: 0x442F, d: [0x80, 0xC4, 0x8A, 0x59, 0xC3, 0x0C, 0x46, 0x3B] }
+const IID_SHELL_FOLDER: Guid = Guid { a: 0x000214E6, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const IID_CONTEXT_MENU: Guid = Guid { a: 0x000214E4, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const IID_CONTEXT_MENU3: Guid = Guid { a: 0xBCFCE0A0, b: 0xEC17, c: 0x11D0, d: [0x8D, 0x10, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x19] }
+
+/// Entry `i` of a COM object's method table.
+fn method(this: u64, i: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(this).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(i)
+}
+
+fn release(this: u64) needs { Com, std.Unsafe } {
+    if this != 0 { let _ = Com.release(method(this, 2), this) }
+}
+
+/// Gives menus and dialogs the app's theme, a `P_THEME` value. uxtheme exports this by number only.
+pub fn set_menu_theme(theme: i32) needs { Win, Com, std.Unsafe } {
+    let lib = Win.load_library(wide("uxtheme.dll"))
+    if lib == 0 { return }
+    let mode = match theme {
+        THEME_DARK | THEME_BLACK => 2
+        THEME_LIGHT => 3
+        _ => 1
+    }
+    let f = Win.get_proc_by_ordinal(lib, 135)
+    if f != 0 { let _ = Com.set_app_mode(f, mode) }
+    // Menus that have been shown already keep their old colors until this.
+    let flush = Win.get_proc_by_ordinal(lib, 136)
+    if flush != 0 { Com.call(flush) }
+}
+
+/// Runs the job, and answers the process exit code: 0, or 1 when something was refused.
+pub fn run_job(job: Job, terminal: i32) -> u8 needs { Win, Shell, Com, ShellCallbacks, std.Unsafe } {
+    let _ = Shell.ole_initialize(0)
+    let ok = match job.verb {
+        "copy" | "move" | "paste-move" | "recycle" | "delete" => transfer(job)
+        "open" => open_files(job.paths)
+        "terminal" => open_terminal(job.arg, terminal)
+        "pick" => choose_folder(job)
+        "bin" => open_files(["shell:RecycleBinFolder"])
+        "thumb" => send_thumbnail(job)
+        "menu" | "properties" => shell_menu(job)
+        _ => false
+    }
+    if job.verb == "paste-move" && ok && Win.open_clipboard(0) != 0 {
+        // The cut files have moved, so pasting them again would fail.
+        let _ = Win.empty_clipboard()
+        let _ = Win.close_clipboard()
+    }
+    let _ = Shell.ole_flush_clipboard()
+    Shell.ole_uninitialize()
+    if ok { 0 } else { 1 }
+}
+
+fn shell_item(path: str) -> u64 needs { Shell } {
+    let out: u64 = 0
+    let hr = Shell.create_item(wide(path), 0, IID_SHELL_ITEM, mut out)
+    if hr < 0 { 0 } else { out }
+}
+
+/// Copy, move and delete through Windows' own engine, with its progress and "replace?" windows.
+fn transfer(job: Job) -> bool needs { Shell, Com, std.Unsafe } {
+    if job.paths.len() == 0 { return false }
+    let op: u64 = 0
+    if Shell.co_create_instance(CLSID_FILE_OPERATION, 0, 23, IID_FILE_OPERATION, mut op) < 0 { return false }
+    defer release(op)
+    let deleting = job.verb == "recycle" || job.verb == "delete"
+    let same_folder = !deleting && (parent_path(job.paths[0]) ?? "") == job.arg
+    // FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING,
+    // FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, FOFX_ADDUNDORECORD.
+    let flags: u32 = match job.verb {
+        // A file too big for the Recycle Bin, or on a network drive, still asks first.
+        "recycle" => 0x40 | 0x10 | 0x4000 | 0x8_0000 | 0x2000_0000
+        "delete" => 0x4000
+        _ => 0x40 | 0x200 | 0x2000_0000 | (if same_folder { 0x8 } else { 0 })
+    }
+    let _ = Com.set_flags(method(op, 5), op, flags)
+    let dest: u64 = if deleting { 0 } else { shell_item(job.arg) }
+    if !deleting && dest == 0 { return false }
+    defer release(dest)
+    let queued: u64 = 0
+    for p in job.paths {
+        let item = shell_item(p)
+        if item == 0 { continue }
+        let hr = match job.verb {
+            "copy" => Com.transfer(method(op, 16), op, item, dest, 0, 0)
+            "move" | "paste-move" => Com.transfer(method(op, 14), op, item, dest, 0, 0)
+            _ => Com.remove(method(op, 18), op, item, 0)
+        }
+        if hr >= 0 { queued += 1 }
+        release(item)
+    }
+    if queued == 0 { return false }
+    Com.plain(method(op, 21), op) >= 0
+}
+
+fn open_files(paths: Vec<str>) -> bool needs { Win, Shell, std.Unsafe } {
+    let ok = true
+    for p in paths {
+        let dir = parent_path(p) ?? p.clone()
+        // SEE_MASK_NOASYNC: this process ends as soon as the call returns.
+        let info = ExecInfo {
+            cb: std.mem.size_of<ExecInfo>().to_u32(), mask: 0x100
+            file: wide_static(p).raw(), dir: wide_static(dir).raw()
+        }
+        if Shell.execute(mut info) == 0 { ok = false }
+    }
+    ok
+}
+
+/// Sends the window Windows' own picture of a file: a thumbnail, or its icon. `job.arg` is the
+/// preview's number, the size wanted, and the window.
+fn send_thumbnail(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
+    let parts = job.arg.split("|")
+    if parts.len() != 3 || job.paths.len() != 1 { return false }
+    let id = std.num.parse_u64(parts[0]) ?? return false
+    let size = std.num.parse_u64(parts[1]) ?? return false
+    let window = std.num.parse_u64(parts[2]) ?? return false
+    let item: u64 = 0
+    if Shell.create_item(wide(job.paths[0]), 0, IID_IMAGE_FACTORY, mut item) < 0 { return false }
+    defer release(item)
+    let bitmap: u64 = 0
+    if Com.get_image(method(item, 3), item, size | (size << 32), 0, mut bitmap) < 0 { return false }
+    let facts = BitmapFacts {}
+    if Shell.get_bitmap(bitmap, 32, mut facts) == 0 || facts.width <= 0 || facts.height <= 0 { return false }
+    let n = facts.width.to_u64() * facts.height.to_u64()
+    let data = std.ffi.MutPtr.from_raw<u32>(Win.heap_alloc(Win.get_process_heap(), 8, 8 + n * 4).raw())
+    if data.is_null() { return false }
+    data.write(facts.width.to_u32())
+    data.write_at(1, facts.height.to_u32())
+    let dc = Win.create_compatible_dc(0)
+    let info = BitmapInfo { width: facts.width, height: -facts.height }
+    if Shell.get_pixels(dc, bitmap, 0, facts.height.to_u32(), data.raw() + 8, mut info, 0) == 0 { return false }
+    // Some pictures come without any opacity, which would make them invisible, and some with
+    // colours that haven't been multiplied by it, which would fringe their edges.
+    let shaped = false
+    let raw = false
+    for i in 0..n {
+        let c = data.read_at(i + 2)
+        let a = c >> 24
+        if a != 0 { shaped = true }
+        if ((c >> 16) & 0xFF) > a || ((c >> 8) & 0xFF) > a || (c & 0xFF) > a { raw = true }
+    }
+    if !shaped {
+        for i in 0..n { data.write_at(i + 2, data.read_at(i + 2) | 0xFF00_0000) }
+    } else if raw {
+        for i in 0..n { data.write_at(i + 2, premultiplied(data.read_at(i + 2))) }
+    }
+    Win.send_copy(window, 0x4A, 0, CopyData { id, size: (8 + n * 4).to_u32(), data }) != 0
+}
+
+/// `kind` is a `P_TERMINAL` value.
+fn open_terminal(dir: str, kind: i32) -> bool needs { Win, Shell, std.Unsafe } {
+    // The folder is never put on the command line: Windows Terminal would run whatever follows a
+    // `;` in its name. It's started in the folder instead, and told to stay there.
+    if kind == 0 {
+        let info = ExecInfo {
+            cb: std.mem.size_of<ExecInfo>().to_u32(), mask: 0x100 | 0x400
+            file: wide_static("wt.exe").raw(), params: wide_static("-d .").raw(), dir: wide_static(dir).raw()
+        }
+        if Shell.execute(mut info) != 0 { return true }
+    }
+    let plain = ExecInfo {
+        cb: std.mem.size_of<ExecInfo>().to_u32(), mask: 0x100
+        file: wide_static(if kind == 2 { "cmd.exe" } else { "powershell.exe" }).raw(), dir: wide_static(dir).raw()
+    }
+    Shell.execute(mut plain) != 0
+}
+
+/// Shows Windows' window for picking a folder, and sends the answer to the window in `job.arg`.
+fn choose_folder(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
+    let window = std.num.parse_u64(job.arg) ?? return false
+    let dialog: u64 = 0
+    if Shell.co_create_instance(CLSID_OPEN_DIALOG, 0, 1, IID_OPEN_DIALOG, mut dialog) < 0 { return false }
+    defer release(dialog)
+    // FOS_PICKFOLDERS and FOS_FORCEFILESYSTEM
+    let _ = Com.set_flags(method(dialog, 9), dialog, 0x60)
+    let _ = Com.set_text(method(dialog, 17), dialog, wide("Start bloodyfiles in"))
+    if job.paths.len() > 0 {
+        let from = shell_item(job.paths[0])
+        if from != 0 { let _ = Com.set_object(method(dialog, 12), dialog, from) }
+        release(from)
+    }
+    if Com.show(method(dialog, 3), dialog, 0) < 0 { return false }
+    let item: u64 = 0
+    if Com.get_object(method(dialog, 20), dialog, mut item) < 0 { return false }
+    defer release(item)
+    let text: u64 = 0
+    // SIGDN_FILESYSPATH
+    if Com.get_name(method(item, 5), item, 0x8005_8000, mut text) < 0 { return false }
+    let path = read_wide_at(text)
+    let bytes = std.utf16.utf8_to_utf16(path).len() * 2
+    Win.send_copy(window, 0x4A, 0, CopyData { id: PICKED_FOLDER, size: bytes.to_u32(), data: std.ffi.MutPtr.from_raw<u32>(text) }) != 0
+}
+
+/// Marks a message that carries a folder's path, not a picture.
+pub const PICKED_FOLDER: u64 = 0xF01D_E400_0000
+
+const CLSID_OPEN_DIALOG: Guid = Guid { a: 0xDC1C5A9C, b: 0xE88A, c: 0x4DDE, d: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7] }
+const IID_OPEN_DIALOG: Guid = Guid { a: 0xD57C7288, b: 0xD4AD, c: 0x4768, d: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60] }
+
+/// The menu object for files in one folder, or for a folder's background when `paths` is empty.
+fn context_menu(paths: Vec<str>, dir: str, hwnd: u64) -> u64 needs { Shell, Com, std.Unsafe } {
+    let out: u64 = 0
+    if paths.len() == 0 {
+        let pidl: u64 = 0
+        if Shell.parse_name(wide(dir), 0, mut pidl, 0, 0) < 0 { return 0 }
+        let folder: u64 = 0
+        if Shell.bind_to_object(0, pidl, 0, IID_SHELL_FOLDER, mut folder) < 0 { return 0 }
+        let hr = Com.view_object(method(folder, 8), folder, hwnd, IID_CONTEXT_MENU, mut out)
+        release(folder)
+        return if hr < 0 { 0 } else { out }
+    }
+    let folder: u64 = 0
+    let items: Vec<u64> = []
+    for p in paths {
+        let pidl: u64 = 0
+        if Shell.parse_name(wide(p), 0, mut pidl, 0, 0) < 0 { continue }
+        let owner: u64 = 0
+        let last: u64 = 0
+        if Shell.bind_to_parent(pidl, IID_SHELL_FOLDER, mut owner, mut last) < 0 { continue }
+        // Every file is in the same folder, so the first one's parent serves them all.
+        if folder == 0 { folder = owner } else { release(owner) }
+        items.push(last)
+    }
+    if folder == 0 { return 0 }
+    let hr = Com.ui_object(method(folder, 10), folder, hwnd, items.len().to_u32(), items, IID_CONTEXT_MENU, 0, mut out)
+    release(folder)
+    if hr < 0 { 0 } else { out }
+}
+
+/// Shows Windows' full right-click menu at the pointer and runs what was picked, or opens the
+/// Properties window. Waits until windows the command opened in this process have closed.
+fn shell_menu(job: Job) -> bool needs { Win, Shell, Com, ShellCallbacks, std.Unsafe } {
+    let inst = Win.get_module_handle(0)
+    let class = wide_static("bloodyfiles.menu")
+    let _ = Win.register_class(WndClassExW {
+        cb_size: std.mem.size_of<WndClassExW>().to_u32(), style: 0, wnd_proc: ShellCallbacks.menu_proc()
+        cls_extra: 0, wnd_extra: 0, instance: inst, icon: 0, cursor: Win.load_cursor(0, 32512)
+        background: 0, menu_name: 0, class_name: class, icon_sm: 0
+    })
+    let hwnd = Win.create_window(0x80, wide("bloodyfiles.menu"), wide(""), 0x8000_0000, 0, 0, 0, 0, 0, 0, inst, 0)
+    if hwnd == 0 { return false }
+    let parts = job.arg.split("|")
+    let dir = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let menu_object = context_menu(job.paths, dir, hwnd)
+    if menu_object == 0 { return false }
+    // Windows counts the property sheets and copy windows it opens on this reference.
+    let count = Shell.heap_alloc_i32(Win.get_process_heap(), 8, 8)
+    let unknown: u64 = 0
+    if Shell.create_thread_ref(count, mut unknown) >= 0 { Shell.set_process_ref(unknown) }
+
+    let menu = Win.create_popup_menu()
+    let extended = Win.get_key_state(0x10) < 0
+    let _ = Com.fill_menu(method(menu_object, 3), menu_object, menu, 0, 1, 0x7FFF, if extended { 0x100 } else { 0 })
+    let at = Point {}
+    let _ = Win.get_cursor_pos(mut at)
+    let info = InvokeInfo { cb: std.mem.size_of<InvokeInfo>().to_u32(), mask: 0x4000 | 0x2000_0000, hwnd, verb: 0, verb_w: 0, at }
+    if job.verb == "properties" {
+        info.verb = std.ffi.MutPtr.raw(ansi_static("properties"))
+        info.verb_w = wide_static("properties").raw()
+    } else {
+        let menu3: u64 = 0
+        if Com.query(method(menu_object, 0), menu_object, IID_CONTEXT_MENU3, mut menu3) >= 0 {
+            let _ = Win.set_window_long(hwnd, -21, menu3.to_i64())
+        }
+        let _ = Win.set_foreground_window(hwnd)
+        let picked = Win.track_popup_menu(menu, 0x100 | 0x2, at.x, at.y, hwnd, 0)
+        if picked <= 0 { return true }
+        info.verb = picked.to_u64() - 1
+        info.verb_w = info.verb
+    }
+    let ok = Com.invoke(method(menu_object, 4), menu_object, info) >= 0
+    pump_until_done(count)
+    ok
+}
+
+fn ansi_static(s: str) -> std.ffi.MutPtr<u16> needs { Win, std.Unsafe } {
+    let p = Win.heap_alloc(Win.get_process_heap(), 8, s.len() + 2)
+    let i: u64 = 0
+    while i < s.len() {
+        let hi: u16 = if i + 1 < s.len() { s.byte(i + 1).to_u16() } else { 0 }
+        p.write_at(i / 2, s.byte(i).to_u16() | (hi << 8))
+        i += 2
+    }
+    p
+}
+
+/// Handles messages until only our own reference is left. A command that never lets go is
+/// abandoned after half an hour.
+fn pump_until_done(count: std.ffi.MutPtr<i32>) needs { Win, std.Unsafe } {
+    let started = Win.get_tick_count()
+    let m = Msg {}
+    loop {
+        while Win.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            let _ = Win.translate_message(m)
+            let _ = Win.dispatch_message(m)
+        }
+        let age = Win.get_tick_count() - started
+        if (count.read() <= 1 && age > 700) || age > 1_800_000 { return }
+        let _ = Win.msg_wait(0, 0, 200, 0x4FF, 4)
+    }
+}
+
+/// Passes owner-drawn submenu messages ("Send to", "Open with") on to the shell.
+@c_fn("bf_menu_proc")
+pub fn menu_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Win, Com } {
+        let menu3 = Win.get_window_long(h, -21).to_u64()
+        if menu3 != 0 && (m == 0x117 || m == 0x2B || m == 0x2C || m == 0x120) {
+            let r: i64 = 0
+            if Com.menu_message(method(menu3, 7), menu3, m, w, l, mut r) >= 0 {
+                return if m == 0x120 { r } else if m == 0x117 { 0 } else { 1 }
+            }
+        }
+        Win.def_window_proc(h, m, w, l)
+    }
+}

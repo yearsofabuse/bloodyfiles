@@ -1,0 +1,462 @@
+/// Dragging files in and out, through OLE, the way every Windows program does it. Files dropped here
+/// are copied or moved by a helper process, like any other file job.
+namespace bloodyfiles
+
+/// `FORMATETC`
+@repr(C)
+@derive(Copy)
+pub struct FormatEtc { format: u16, device: u64 = 0, aspect: u32 = 1, index: i32 = -1, medium: u32 = 1 }
+
+/// `STGMEDIUM`
+@repr(C)
+@derive(Copy)
+pub struct StgMedium { kind: u32 = 0, data: u64 = 0, owner: u64 = 0 }
+
+/// `LVHITTESTINFO`
+@repr(C)
+@derive(Copy)
+pub struct HitTest { x: i32, y: i32, flags: u32 = 0, item: i32 = -1, sub: i32 = 0, group: i32 = 0 }
+
+/// What's being dragged over the window right now.
+pub struct Drag {
+    paths: Vec<str> = []
+    /// OLE's data object, only ours to use until the drag leaves.
+    data: u64 = 0
+    /// Windows' helper that draws the picture under the pointer.
+    picture: u64 = 0
+    right_button: bool = false
+    /// Something that isn't files yet, like a picture from a web page or a mail attachment.
+    other: bool = false
+    /// When the pointer reached the tab it's over, to open it after a moment.
+    since: u64 = 0
+    effect: u32 = 0
+}
+
+pub const DROP_COPY: u32 = 1
+pub const DROP_MOVE: u32 = 2
+
+const CLSID_DRAG_HELPER: Guid = Guid { a: 0x4657278A, b: 0x411B, c: 0x11D2, d: [0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0] }
+const IID_DROP_HELPER: Guid = Guid { a: 0x4657278B, b: 0x411B, c: 0x11D2, d: [0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0] }
+const IID_DATA_OBJECT: Guid = Guid { a: 0x0000010E, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const IID_DROP_TARGET: Guid = Guid { a: 0x00000122, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+
+/// The methods of our `IDropTarget`, in the order COM wants them.
+pub shareable extern service DropCallbacks {
+    @c_symbol("bf_drop_query")
+    fn query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("bf_drop_count")
+    fn count() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bf_drop_enter")
+    fn enter() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>;
+    @c_symbol("bf_drop_over")
+    fn over() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
+    @c_symbol("bf_drop_leave")
+    fn leave() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("bf_drop_commit")
+    fn commit() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>;
+}
+
+@repr(C)
+@derive(Copy)
+struct DropTable {
+    query: std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    add_ref: std.ffi.CFn<fn(u64) -> u32>
+    release: std.ffi.CFn<fn(u64) -> u32>
+    enter: std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>
+    over: std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    leave: std.ffi.CFn<fn(u64) -> i32>
+    drop: std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Out
+// ---------------------------------------------------------------------------------------------
+
+/// Drags the selected files. Returns once they've been dropped, or the drag was given up.
+fn drag_out(h: u64) needs { Win, Shell, Com, Threads, std.Unsafe } {
+    let (paths, _) = selected_paths(h)
+    if paths.len() == 0 { return }
+    let folder: u64 = 0
+    if Shell.parse_name(wide(parent_path(paths[0]) ?? ""), 0, mut folder, 0, 0) < 0 { return }
+    let whole: Vec<u64> = []
+    let names: Vec<u64> = []
+    for p in paths {
+        let id: u64 = 0
+        if Shell.parse_name(wide(p), 0, mut id, 0, 0) < 0 { continue }
+        whole.push(id)
+        names.push(Shell.last_id(id))
+    }
+    let data: u64 = 0
+    let made = names.len() > 0 && Shell.create_data(folder, names.len().to_u32(), names, 0, IID_DATA_OBJECT, mut data) >= 0
+    if made {
+        let effect: u32 = 0
+        // Copy, move or make a shortcut. If the other program answers "moved", it has done that
+        // itself, so nothing is ever deleted here.
+        let _ = Shell.do_drag(0, data, 0, 7, mut effect)
+        release(data)
+    }
+    for id in whole { Win.co_task_mem_free(id) }
+    Win.co_task_mem_free(folder)
+    refresh_unwatched(h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// In
+// ---------------------------------------------------------------------------------------------
+
+/// Tells Windows that files can be dropped on this window.
+fn accept_drops(h: u64) needs { Win, Shell, DropCallbacks, std.Unsafe } {
+    if Shell.ole_initialize(0) < 0 { return }
+    // Both live as long as the process: the table of methods, then the object, which is the
+    // table's address and our window.
+    let table = Win.heap_alloc(Win.get_process_heap(), 8, 56).raw()
+    let object = Win.heap_alloc(Win.get_process_heap(), 8, 16).raw()
+    std.ffi.MutPtr.from_raw<DropTable>(table).write(DropTable {
+        query: DropCallbacks.query(), add_ref: DropCallbacks.count(), release: DropCallbacks.count()
+        enter: DropCallbacks.enter(), over: DropCallbacks.over(), leave: DropCallbacks.leave(), drop: DropCallbacks.commit()
+    })
+    std.ffi.MutPtr.from_raw<u64>(object).write(table)
+    std.ffi.MutPtr.from_raw<u64>(object).write_at(1, h)
+    let _ = Shell.register_drop(h, object)
+}
+
+fn window_of(this: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(this).read_at(1) }
+
+@c_fn("bf_drop_query")
+pub fn drop_query(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let want = std.ffi.Ptr.from_raw<Guid>(iid).read()
+        // IUnknown or IDropTarget.
+        let ours = (want.a == 0 || want.a == 0x122) && want.b == 0 && want.c == 0 && want.d[0] == 0xC0 && want.d[7] == 0x46
+        std.ffi.MutPtr.from_raw<u64>(out).write(if ours { this } else { 0 })
+        if ours { 0 } else { -2147467262 }
+    }
+}
+
+/// The object is never freed, so its count doesn't matter.
+@c_fn("bf_drop_count")
+pub fn drop_count(this: u64) -> u32 { if this == 0 { 0 } else { 1 } }
+
+@c_fn("bf_drop_enter")
+pub fn drop_enter(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> i32 {
+    provide { std.Unsafe, Win, Gfx, Shell, Com, Threads, std.sys.Host } {
+        let h = window_of(this)
+        let picture: u64 = 0
+        let _ = Shell.co_create_instance(CLSID_DRAG_HELPER, 0, 1, IID_DROP_HELPER, mut picture)
+        let paths = dragged_paths(data)
+        let other = paths.len() == 0 && holds_virtual_files(data)
+        if take(h) is .Some(a) {
+            let b = move a
+            b.drag = Drag { paths: move paths, data, picture, right_button: (keys & 2) != 0, other }
+            put(h, move b)
+        }
+        let out = std.ffi.MutPtr.from_raw<u32>(effect)
+        let e = drag_over(h, keys, at, out.read())
+        out.write(e)
+        if picture != 0 { let _ = Com.picture_enter(method(picture, 3), picture, h, data, point_of(at), e) }
+        0
+    }
+}
+
+@c_fn("bf_drop_over")
+pub fn drop_over(this: u64, keys: u32, at: u64, effect: u64) -> i32 {
+    provide { std.Unsafe, Win, Gfx, Shell, Com, Threads, std.sys.Host } {
+        let h = window_of(this)
+        let out = std.ffi.MutPtr.from_raw<u32>(effect)
+        let e = drag_over(h, keys, at, out.read())
+        out.write(e)
+        let picture = std.hot.try_with_box<App, u64>(state_of(h), { a => a.drag.picture }) ?? 0
+        if picture != 0 { let _ = Com.picture_over(method(picture, 5), picture, point_of(at), e) }
+        0
+    }
+}
+
+@c_fn("bf_drop_leave")
+pub fn drop_leave(this: u64) -> i32 {
+    provide { std.Unsafe, Win, Com } {
+        let h = window_of(this)
+        let drag = end_drag(h)
+        // The label would otherwise follow the pointer into the next program.
+        describe(drag.data, NO_LABEL, "")
+        if drag.picture != 0 {
+            let _ = Com.plain(method(drag.picture, 4), drag.picture)
+            release(drag.picture)
+        }
+        0
+    }
+}
+
+@c_fn("bf_drop_commit")
+pub fn drop_commit(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> i32 {
+    provide { std.Unsafe, Win, Gfx, Shell, Com, Threads, std.sys.Host } {
+        let h = window_of(this)
+        let out = std.ffi.MutPtr.from_raw<u32>(effect)
+        let allowed = out.read()
+        let e = drag_over(h, keys, at, allowed)
+        let dest = std.hot.try_with_box<App, str>(state_of(h), { a => a.drop_path(a.drop) }) ?? ""
+        let drag = end_drag(h)
+        out.write(e)
+        if drag.picture != 0 {
+            let _ = Com.picture_drop(method(drag.picture, 6), drag.picture, data, point_of(at), e)
+            release(drag.picture)
+        }
+        if dest.is_empty() || (e == 0 && !drag.right_button) {
+            out.write(0)
+            return 0
+        }
+        if drag.other {
+            out.write(shell_drop(dest, data, keys, at, allowed))
+            return 0
+        }
+        // Holding Ctrl or Shift has already answered.
+        let ask = pref(h, P_DRAG) == 3 && (keys & 0xC) == 0
+        if (drag.right_button || ask) && dest != BIN {
+            e = match show_menu(h, [(1, "&Copy here"), (2, "&Move here"), (0, ""), (3, "Cancel")], [], .None) {
+                1 => DROP_COPY
+                2 => DROP_MOVE
+                _ => 0
+            }
+        }
+        if e != 0 && drag.paths.len() > 0 {
+            let verb = if dest == BIN { "recycle" } else if e == DROP_MOVE { "move" } else { "copy" }
+            start_job(h, Job { verb: move verb, arg: if dest == BIN { "" } else { dest.clone() }, paths: drag.paths.clone() })
+        }
+        // Our helper does the moving. Answering "moved" would tell the other program to delete the
+        // originals, perhaps before they're safely across.
+        out.write(if e == DROP_COPY { DROP_COPY } else { 0 })
+        0
+    }
+}
+
+/// A `POINTL` that came in one register. Monitors left of the main one have negative positions.
+pub fn point_of(at: u64) -> Point { Point { x: signed(at & 0xFFFF_FFFF), y: signed(at >> 32) } }
+
+fn signed(n: u64) -> i32 { if n >= 0x8000_0000 { (n.to_i64() - 0x1_0000_0000).to_i32() } else { n.to_i32() } }
+
+/// Forgets the drag and takes its highlight away.
+fn end_drag(h: u64) -> Drag needs { Win } {
+    let drag = Drag {}
+    if take(h) is .Some(a) {
+        let b = move a
+        drag = std.mem.replace(mut b.drag, Drag {})
+        b.drop = .None
+        let list = b.ui.list
+        put(h, move b)
+        redraw(h)
+        redraw(list)
+    }
+    drag
+}
+
+/// What `drop_path` answers for the Recycle Bin. No path looks like it.
+const BIN: str = "|bin"
+
+/// The folder files would go to, `BIN`, or nothing.
+fn App.drop_path(a: App, d: Drop) -> str needs { Win, std.Unsafe } {
+    let here = a.tabs[a.current].path.clone()
+    match d {
+        .None => ""
+        .Here => if a.listing.error == 0 { here } else { "" }
+        .Row(r) => match a.listing.entry_at(r) {
+            .Some(e) => join_path(a.listing.path, a.listing.name(e))
+            .None => ""
+        }
+        .On(hit) => match hit {
+            .Place(i) => if i < a.places.len() { a.places[i].path.clone() } else { "" }
+            .Tab(i) => if i < a.tabs.len() && a.tabs[i].path != PAGE { a.tabs[i].path.clone() } else { "" }
+            .Crumb(i) => {
+                let parts = crumbs(here)
+                if i < parts.len() { parts[i].path.clone() } else { "" }
+            }
+            .Up => parent_path(here) ?? ""
+            .Home => home_folder()
+            .Bin => BIN
+            _ => ""
+        }
+    }
+}
+
+/// Follows the pointer: picks what's under it, lights it up, and answers what a drop would do.
+fn drag_over(h: u64, keys: u32, at: u64, allowed: u32) -> u32 needs { Win, Shell, Com, Threads, std.Unsafe } {
+    let ui = ui_of(h)
+    let p = point_of(at)
+    let _ = Win.screen_to_client(h, mut p)
+    let l = std.hot.try_with_box<App, Layout>(state_of(h), { a => a.layout() }) ?? layout_of(ui, 0, 0)
+    let row: i64 = -1
+    if l.list.contains(p.x, p.y) {
+        let t = HitTest { x: p.x - l.list.left, y: p.y - l.list.top }
+        row = Win.send_hit(ui.list, LVM_HITTEST, 0, mut t)
+        // Near the top or bottom, the list scrolls.
+        let step = if p.y > l.list.bottom - ui.px(24) { ui.px(30) } else if t.y < ui.px(58) && t.y > ui.px(30) { -ui.px(30) } else { 0 }
+        if step != 0 { let _ = Win.send_message(ui.list, 0x1014, 0, step.to_i64()) }
+    }
+    let now = Win.get_tick_count()
+    let .Some(a) = take(h) else { return 0 }
+    let drop: Drop = if l.list.contains(p.x, p.y) {
+        let over: Drop = .Here
+        if row >= 0 {
+            if a.listing.entry_at(row.to_u64()) is .Some(e) {
+                if a.listing.entries[e].is_dir() { over = .Row(row.to_u64()) }
+            }
+        }
+        // Dropping a folder on itself does nothing, so treat it as the space around it.
+        if a.drag.paths.contains(a.drop_path(over)) { .Here } else { over }
+    } else {
+        match a.hit_test(p.x, p.y) {
+            .CloseTab(i) => Drop.On(Hit.Tab(i))
+            .Tab(i) => Drop.On(Hit.Tab(i))
+            .Place(i) => Drop.On(Hit.Place(i))
+            .Crumb(i) => Drop.On(Hit.Crumb(i))
+            .Home => Drop.On(Hit.Home)
+            .Up => Drop.On(Hit.Up)
+            .Bin => Drop.On(Hit.Bin)
+            _ => .None
+        }
+    }
+    let dest = a.drop_path(drop)
+    let effect = if a.drag.other {
+        if dest.is_empty() || dest == BIN { 0 } else { allowed & DROP_COPY }
+    } else {
+        drop_effect(a.drag.paths, dest, keys, allowed, ui.prefs.get(P_DRAG))
+    }
+    // Nothing lights up where a drop would do nothing.
+    let lit = if effect == 0 && !a.drag.right_button { Drop.None } else { drop }
+    let changed = a.drop != lit || a.drag.effect != effect
+    if a.drop != lit { a.drag.since = now }
+    let was = a.drop
+    a.drop = lit
+    a.drag.effect = effect
+    let rest = ui.prefs.get(P_REST)
+    let rested = rest != 2 && now - a.drag.since > 800
+    let open: Option<u64> = match drop {
+        .On(hit) => match hit {
+            .Tab(i) => if i != a.current && rested && a.tabs[i].path != PAGE { .Some(i) } else { .None }
+            _ => .None
+        }
+        _ => .None
+    }
+    let inside = if rested && rest == 1 && lit is .Row(_) { dest.clone() } else { "" }
+    if !inside.is_empty() { a.drag.since = now }
+    let data = a.drag.data
+    let zones: Vec<Rect> = [a.zone_of(hit_of(was)), a.zone_of(hit_of(lit))]
+    put(h, move a)
+    if changed {
+        for r in [row_of_drop(was), row_of_drop(lit)] {
+            if r >= 0 { let _ = Win.send_message(ui.list, LVM_REDRAWITEMS, r.to_u64(), r) }
+        }
+        for z in zones { if !z.is_empty() { let _ = Win.invalidate(h, z, 0) } }
+        if was == .Here || lit == .Here { redraw(h) }
+        describe(data, effect, if dest == BIN { "Recycle Bin" } else { leaf_name(dest) })
+    }
+    if open is .Some(i) { switch_tab(h, i) }
+    if !inside.is_empty() { go(h, inside, "", .New) }
+    effect
+}
+
+fn hit_of(d: Drop) -> Hit {
+    match d {
+        .On(hit) => hit
+        _ => .None
+    }
+}
+
+fn row_of_drop(d: Drop) -> i64 {
+    match d {
+        .Row(r) => r.to_i64()
+        _ => -1
+    }
+}
+
+/// Whether dropping `paths` on `dest` copies, moves or does nothing, by File Explorer's rules: Ctrl
+/// copies, Shift moves, and otherwise files move within a drive and are copied between drives.
+/// `rule` is a `P_DRAG` value: 1 always moves and 2 always copies.
+pub fn drop_effect(paths: Vec<str>, dest: str, keys: u32, allowed: u32, rule: i32) -> u32 {
+    if paths.len() == 0 || dest.is_empty() { return 0 }
+    if dest == BIN { return allowed & DROP_MOVE }
+    let to = std.text.ascii_lower_str(dest)
+    for p in paths {
+        // A folder can't go inside itself.
+        let from = std.text.ascii_lower_str(p)
+        if to == from || to.starts_with("$from\\") { return 0 }
+    }
+    let first = std.text.ascii_lower_str(paths[0])
+    let same_folder = (parent_path(first) ?? "") == to
+    let same_drive = sub(first, 0, root_len(first)) == sub(to, 0, root_len(to))
+    let usual = if rule == 1 || (rule != 2 && same_drive) { DROP_MOVE } else { DROP_COPY }
+    let wish = if (keys & 8) != 0 { DROP_COPY } else if (keys & 4) != 0 { DROP_MOVE } else { usual }
+    if wish == DROP_MOVE && same_folder { return 0 }
+    if (wish & allowed) != 0 { wish } else if wish == DROP_MOVE { allowed & DROP_COPY } else { 0 }
+}
+
+/// The files in a data object, as Windows' `CF_HDROP` list.
+fn dragged_paths(data: u64) -> Vec<str> needs { Win, Shell, Com, std.Unsafe } {
+    let out: Vec<str> = []
+    let medium = StgMedium {}
+    if Com.get_data(method(data, 3), data, FormatEtc { format: 15 }, mut medium) < 0 { return out }
+    out = files_in(medium.data)
+    Shell.release_medium(mut medium)
+    out
+}
+
+/// The paths in an `HDROP`, which the clipboard uses too.
+fn files_in(drop: u64) -> Vec<str> needs { Win } {
+    let paths: Vec<str> = []
+    if drop == 0 { return paths }
+    let none: Vec<u16> = [0]
+    let n = Win.drag_query_file(drop, std.u32.MAX, mut none, 0)
+    let buf: Vec<u16> = Vec.filled(32768, 0)
+    for i in 0..n {
+        if Win.drag_query_file(drop, i, mut buf, 32768) > 0 { paths.push(from_wide(buf)) }
+    }
+    paths
+}
+
+fn holds_virtual_files(data: u64) -> bool needs { Win, Com, std.Unsafe } {
+    let format = Win.register_clipboard_format(wide("FileGroupDescriptorW")).to_u16()
+    Com.query_data(method(data, 5), data, FormatEtc { format }) == 0
+}
+
+/// Hands a drop that isn't plain files to Windows' own folder, which can turn it into files.
+fn shell_drop(dest: str, data: u64, keys: u32, at: u64, allowed: u32) -> u32 needs { Win, Shell, Com, std.Unsafe } {
+    let id: u64 = 0
+    if Shell.parse_name(wide(dest), 0, mut id, 0, 0) < 0 { return 0 }
+    let folder: u64 = 0
+    let _ = Shell.bind_to_object(0, id, 0, IID_SHELL_FOLDER, mut folder)
+    Win.co_task_mem_free(id)
+    if folder == 0 { return 0 }
+    let target: u64 = 0
+    let _ = Com.view_object(method(folder, 8), folder, 0, IID_DROP_TARGET, mut target)
+    release(folder)
+    if target == 0 { return 0 }
+    let effect = allowed & DROP_COPY
+    let _ = Com.target_drop(method(target, 3), target, data, keys, at, mut effect)
+    effect = allowed & DROP_COPY
+    let _ = Com.target_drop(method(target, 6), target, data, keys, at, mut effect)
+    release(target)
+    effect
+}
+
+/// Tells `describe` to take its label away.
+const NO_LABEL: u32 = 0xFFFF_FFFF
+
+/// Writes "Move to Photos" beside the pointer, as File Explorer does.
+fn describe(data: u64, effect: u32, name: str) needs { Win, Com, std.Unsafe } {
+    if data == 0 { return }
+    // DROPDESCRIPTION: a number, then two 260 character strings.
+    let mem = Win.global_alloc(0x42, 1044)
+    if mem == 0 { return }
+    let p = Win.global_lock(mem)
+    p.write((effect & 0xFFFF).to_u16())
+    p.write_at(1, (effect >> 16).to_u16())
+    let text = std.utf16.utf8_to_utf16(if effect == DROP_MOVE { "Move to %1" } else if effect == DROP_COPY { "Copy to %1" } else { "" })
+    let what = std.utf16.utf8_to_utf16(name)
+    for i in 0..text.len() { p.write_at(2 + i, text[i]) }
+    for i in 0..what.len() { if i < 259 { p.write_at(262 + i, what[i]) } }
+    let _ = Win.global_unlock(mem)
+    let format = Win.register_clipboard_format(wide("DropDescription")).to_u16()
+    // The data object owns the memory once it takes it.
+    if Com.set_data(method(data, 7), data, FormatEtc { format }, StgMedium { kind: 1, data: mem }, 1) < 0 {
+        let _ = Win.global_free(mem)
+    }
+}

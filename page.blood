@@ -1,0 +1,722 @@
+/// The Settings page. It's a tab like any other, with a list of pages on the left and the settings of
+/// the one picked on the right. settings.blood says what they are; this draws them and handles the
+/// mouse and keyboard.
+namespace bloodyfiles
+
+/// The path of a tab that shows Settings. No folder's path looks like it.
+pub const PAGE: str = "|settings"
+
+pub const VERSION: str = "0.3.0"
+
+pub struct Page {
+    /// Which page is open, as a place in `page_list`.
+    at: u64 = 0
+    scroll: i32 = 0
+    /// For a window too short to list every page.
+    column_scroll: i32 = 0
+    /// Where the keyboard is: a setting's number, or -1 for the list of pages.
+    focus: i64 = -1
+    /// Whether to show that. Only once the keyboard is used.
+    keys: bool = false
+    /// The color strip is being dragged.
+    sliding: bool = false
+    hits: Vec<HitBox> = []
+    /// Every setting on the page and its card, even those scrolled out of view.
+    cards: Vec<(u64, Rect)> = []
+    /// What About says. Drawing needs a little more for a moment, so it's not measured then.
+    memory: u64 = 0
+}
+
+/// One setting, heading or shortcut, and where it is now.
+struct Item { rect: Rect, spec: Spec }
+
+fn on_page(h: u64) -> bool needs { Win } { std.hot.try_with_box<App, bool>(state_of(h), { a => a.ui.page }) ?? false }
+
+/// What a tab is called.
+pub fn tab_title(path: str) -> str { if path == PAGE { "Settings" } else { leaf_name(path) } }
+
+// ---------------------------------------------------------------------------------------------
+// Where things are
+// ---------------------------------------------------------------------------------------------
+
+/// A row's height, and the space below it.
+fn item_height(ui: Ui, s: Spec) -> (i32, i32) {
+    match s.control {
+        .Heading => (ui.px(36), ui.px(4))
+        .Accent => (ui.px(142), ui.px(6))
+        .Keys(_) => (ui.px(38), ui.px(4))
+        .About => (ui.px(232), 0)
+        .Switch | .Choice(_) if s.note.is_empty() => (ui.px(48), ui.px(6))
+        _ => (ui.px(60), ui.px(6))
+    }
+}
+
+fn App.items(a: App, l: Layout) -> Vec<Item> {
+    let ui = a.ui
+    let list = if a.query.is_empty() { page_specs(a.page.at) } else { find_specs(a.query) }
+    let left = l.view.left + ui.px(20)
+    let right = smaller(l.view.right - ui.px(10), left + ui.px(940))
+    let y = l.view.top - a.page.scroll
+    let out: Vec<Item> = []
+    for spec in move list {
+        let (h, gap) = item_height(ui, spec)
+        // A page that starts with a heading doesn't need the space above it.
+        if out.len() == 0 && spec.control is .Heading { y -= ui.px(8) }
+        out.push(Item { rect: Rect { left, top: y, right, bottom: y + h }, spec: move spec })
+        y += h + gap
+    }
+    out
+}
+
+fn page_specs(page: u64) -> Vec<Spec> {
+    let out: Vec<Spec> = []
+    for s in move specs() { if s.page == page { out.push(move s) } }
+    out
+}
+
+/// How tall everything on the page is together.
+fn App.page_height(a: App, items: Vec<Item>, l: Layout) -> i32 {
+    if items.len() == 0 { return 0 }
+    items[items.len() - 1].rect.bottom + a.page.scroll - l.view.top + a.ui.px(16)
+}
+
+/// Where a setting's control is, or an empty box.
+fn Item.spot(it: Item, ui: Ui) -> Rect {
+    let r = it.rect
+    let (w, h) = match it.spec.control {
+        .Switch => (ui.px(40), ui.px(20))
+        .Choice(_) => (smaller(ui.px(204), r.width() * 45 / 100), ui.px(32))
+        .Button(_) | .Folder => (ui.px(104), ui.px(32))
+        _ => return Rect {}
+    }
+    let right = r.right - ui.px(16)
+    let top = r.top + (r.height() - h) / 2
+    Rect { left: right - w, top, right, bottom: top + h }
+}
+
+/// The arrow that puts a setting back. It's left of the control, and of a switch's "On".
+fn Item.undo(it: Item, ui: Ui) -> Rect {
+    let size = ui.px(28)
+    let right = match it.spec.control {
+        .Accent => it.rect.right - ui.px(12)
+        .Switch => it.spot(ui).left - ui.px(38)
+        _ => it.spot(ui).left - ui.px(6)
+    }
+    let top = it.rect.top + (if it.spec.control is .Accent { ui.px(60) - size } else { it.rect.height() - size }) / 2
+    Rect { left: right - size, top, right, bottom: top + size }
+}
+
+/// The nine color circles, and the button for Windows' own color after them.
+fn swatch(ui: Ui, card: Rect, i: u64) -> Rect {
+    let button = ui.px(126)
+    let left = card.left + ui.px(16)
+    let step = smaller(ui.px(34), (card.width() - ui.px(32) - button) / ACCENTS.to_i32())
+    let size = smaller(ui.px(26), step - 2)
+    let top = card.top + ui.px(62)
+    let x = left + step * i.to_i32()
+    if i == ACCENTS { return Rect { left: x + ui.px(4), top: top - ui.px(2), right: x + button, bottom: top + ui.px(28) } }
+    Rect { left: x, top, right: x + size, bottom: top + size }
+}
+
+fn hue_strip(ui: Ui, card: Rect) -> Rect {
+    let left = card.left + ui.px(16)
+    Rect { left, top: card.top + ui.px(104), right: smaller(card.right - ui.px(16), left + ui.px(424)), bottom: card.top + ui.px(122) }
+}
+
+fn App.page_row(a: App, l: Layout, i: u64) -> Rect {
+    let top = l.column.top + a.ui.px(36) * i.to_i32() - a.page.column_scroll
+    Rect { left: l.column.left + a.ui.px(8), top, right: l.column.right - a.ui.px(4), bottom: top + a.ui.px(34) }
+}
+
+fn App.find_page_hits(mut a: App, items: Vec<Item>, l: Layout) {
+    let ui = a.ui
+    a.page.hits.clear()
+    a.page.cards.clear()
+    for i in 0..page_list().len() { a.page.hits.push(HitBox { rect: a.page_row(l, i), hit: .Page(i) }) }
+    for it in items {
+        let id = it.spec.id
+        if id == NO_ID { continue }
+        a.page.cards.push((id, it.rect))
+        match it.spec.control {
+            .Switch => a.page.hits.push(HitBox { rect: it.rect, hit: .Setting(id) })
+            .Accent => {
+                for i in 0..=ACCENTS { a.page.hits.push(HitBox { rect: swatch(ui, it.rect, i), hit: .Swatch(i) }) }
+                a.page.hits.push(HitBox { rect: hue_strip(ui, it.rect).inset(0, -ui.px(4)), hit: .Hue })
+            }
+            _ => a.page.hits.push(HitBox { rect: it.spot(ui), hit: .Setting(id) })
+        }
+        if id < PREF_COUNT && ui.prefs.get(id) != it.spec.start { a.page.hits.push(HitBox { rect: it.undo(ui), hit: .Undo(id) }) }
+    }
+}
+
+pub fn App.page_hit(a: App, l: Layout, x: i32, y: i32) -> Hit {
+    let i = a.page.hits.len()
+    while i > 0 {
+        i -= 1
+        let b = a.page.hits[i]
+        let area = if b.hit is .Page(_) { l.column } else { l.view }
+        if b.rect.contains(x, y) && area.contains(x, y) { return b.hit }
+    }
+    .None
+}
+
+/// The card a hit is on, to redraw no more than that.
+pub fn App.page_zone(a: App, hit: Hit) -> Rect {
+    let id = match hit {
+        .Setting(i) | .Undo(i) => i
+        .Swatch(_) | .Hue => P_ACCENT
+        _ => return a.box_of(hit)
+    }
+    for c in a.page.cards { if c.0 == id { return c.1 } }
+    Rect {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------------------------
+
+fn App.page_canvas(a: App, dc: u64, area: Rect, l: Layout, s: Skin) -> Canvas needs { Win, Gfx, std.Unsafe } {
+    let v = Canvas.open(dc, area, a.ui.theme)
+    if s.base != 0 { v.clear(area, s.base) }
+    v.shape(l.card, a.ui.round(9), s.card, s.card_edge)
+    v
+}
+
+/// Draws the card in Settings' place. The settings go in strips, to keep each canvas small.
+pub fn App.paint_page(mut a: App, dc: u64, dirty: Rect, l: Layout, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    let items = a.items(l)
+    let most = larger(a.page_height(items, l) - l.view.height(), 0)
+    if a.page.scroll > most {
+        a.page.scroll = most
+        items = a.items(l)
+    }
+    a.find_page_hits(items, l)
+    a.scroll = ScrollInfo { max: a.page_height(items, l) - 1, page: larger(l.view.height(), 0).to_u32(), pos: a.page.scroll }
+
+    let pages = page_list()
+    let head = Rect { left: l.card.left, top: l.card.top, right: l.tabs.right, bottom: l.view.top }
+    let area = head.within(dirty)
+    if !area.is_empty() {
+        let v = a.page_canvas(dc, area, l, s)
+        let line = Rect { top: l.card.top + ui.px(6), ..head }
+        if l.column.width() > ui.px(100) { v.text(ui.title, "Settings", Rect { left: l.column.left + ui.px(20), right: l.column.right, ..line }, s.text, 0) }
+        let title = if a.query.is_empty() { pages[a.page.at].1.clone() } else { "Results for “${a.query}”" }
+        v.text(ui.title, title, Rect { left: l.view.left + ui.px(20), right: l.view.right - ui.px(10), ..line }, s.text, 0)
+        v.close()
+    }
+    area = Rect { left: l.card.left, top: l.view.top, right: l.view.left, bottom: l.view.bottom }.within(dirty)
+    if !area.is_empty() {
+        let v = a.page_canvas(dc, area, l, s)
+        for i in 0..pages.len() {
+            let r = a.page_row(l, i)
+            let open = i == a.page.at && a.query.is_empty()
+            a.paint_row_state(v, r, Hit.Page(i), open, a.page.keys && a.page.focus < 0 && open, s)
+            v.glyph(ui.glyphs, pages[i].0, Rect { left: r.left + ui.px(6), right: r.left + ui.px(34), ..r }, if open { s.icon } else { s.dim })
+            v.text(ui.font, pages[i].1, Rect { left: r.left + ui.px(42), right: r.right - ui.px(4), ..r }, s.text, 0)
+        }
+        v.close()
+    }
+    let y = l.view.top
+    while y < l.view.bottom {
+        let strip = Rect { top: y, bottom: smaller(y + ui.px(180), l.view.bottom), ..l.view }
+        area = strip.within(dirty)
+        if !area.is_empty() {
+            let v = a.page_canvas(dc, area, l, s)
+            for it in items { if overlaps(it.rect, area) { a.paint_item(v, it, s) } }
+            if items.len() == 0 { v.text(ui.font, "No setting is called that.", Rect { left: l.view.left + ui.px(20), bottom: l.view.top + ui.px(40), ..l.view }, s.dim, 0) }
+            v.close()
+        }
+        y = strip.bottom
+    }
+    area = Rect { left: l.view.right, top: l.view.top, right: l.tabs.right, bottom: l.view.bottom }.within(dirty)
+    if !area.is_empty() {
+        let v = a.page_canvas(dc, area, l, s)
+        a.paint_bar(v, s)
+        v.close()
+    }
+    area = Rect { left: l.card.left, top: l.view.bottom, right: l.tabs.right, bottom: l.foot.bottom }.within(dirty)
+    if !area.is_empty() { a.page_canvas(dc, area, l, s).close() }
+}
+
+fn App.paint_item(a: App, v: Canvas, it: Item, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    let r = it.rect
+    let id = it.spec.id
+    let title = it.spec.title.clone()
+    match it.spec.control {
+        .Heading => {
+            v.text(ui.bold, title, Rect { left: r.left + ui.px(2), top: r.top + ui.px(10), ..r }, s.text, 0)
+            return
+        }
+        .About => {
+            a.paint_about(v, r, s)
+            return
+        }
+        .Keys(combo) => {
+            v.shape(r, ui.round(7), s.panel, s.panel_edge)
+            let x = r.right - ui.px(12)
+            let combos = combo.split(", ")
+            let i = combos.len()
+            while i > 0 {
+                i -= 1
+                let caps = combos[i].split(" + ")
+                let k = caps.len()
+                while k > 0 {
+                    k -= 1
+                    let w = larger(text_width(v.dc, ui.small, caps[k]) + ui.px(16), ui.px(24))
+                    let cap = Rect { left: x - w, right: x, ..r.middle(w, ui.px(22)) }
+                    v.shape(cap, ui.round(5), s.field, s.field_edge)
+                    v.text(ui.small, caps[k], cap, s.text, DT_CENTER)
+                    x -= w + ui.px(5)
+                }
+                x -= ui.px(10)
+            }
+            v.text(ui.font, title, Rect { left: r.left + ui.px(16), right: x, ..r }, s.text, 0)
+            return
+        }
+        _ => {}
+    }
+    let hot = a.hot == Hit.Setting(id)
+    let focused = a.page.keys && a.page.focus == id.to_i64()
+    v.shape(r, ui.round(7), s.panel, if focused { s.accent } else { s.panel_edge })
+    if hot && it.spec.control is .Switch { v.shape(r, ui.round(7), s.hover, 0) }
+    let line = if it.spec.control is .Accent { Rect { bottom: r.top + ui.px(60), ..r } } else { r }
+    v.glyph(ui.glyphs, it.spec.icon, Rect { left: r.left + ui.px(12), right: r.left + ui.px(44), ..line }, s.icon)
+    let spot = it.spot(ui)
+    let changed = id < PREF_COUNT && ui.prefs.get(id) != it.spec.start
+    let words = Rect { left: r.left + ui.px(56), right: if changed { it.undo(ui).left - ui.px(6) } else if spot.is_empty() { r.right - ui.px(16) } else { spot.left - ui.px(12) }, ..line }
+    let note = if it.spec.control is .Folder { if a.start_folder.is_empty() { "Not chosen yet" } else { a.start_folder.clone() } } else { it.spec.note.clone() }
+    if note.is_empty() {
+        v.text(ui.font, title, words, s.text, 0)
+    } else {
+        v.text(ui.font, title, Rect { top: line.top + ui.px(9), bottom: line.top + ui.px(31), ..words }, s.text, 0)
+        v.text(ui.small, note, Rect { top: line.top + ui.px(30), bottom: line.top + ui.px(50), ..words }, s.dim, 0)
+    }
+    if changed {
+        let back = it.undo(ui)
+        a.paint_state(v, back, ui.round(6), Hit.Undo(id), false, s)
+        v.glyph(ui.tiny_glyphs, 0xE7A7, back, s.dim)
+    }
+    match it.spec.control {
+        .Switch => {
+            let on = ui.prefs.on(id)
+            v.text(ui.small, if on { "On" } else { "Off" }, Rect { left: spot.left - ui.px(36), right: spot.left - ui.px(9), ..line }, s.dim, DT_RIGHT)
+            let round = ui.pill(spot.height())
+            v.shape(spot, round, if on { s.accent } else { s.field }, if on { 0 } else { s.dim })
+            let size = ui.px(if on { 14 } else { 12 })
+            let x = if on { spot.right - ui.px(3) - size } else { spot.left + ui.px(4) }
+            v.shape(Rect { left: x, right: x + size, ..spot.middle(size, size) }, ui.pill(size), if on { s.on_accent } else { s.dim }, 0)
+        }
+        .Choice(options) => {
+            v.shape(spot, ui.round(6), s.field, s.field_edge)
+            if hot { v.shape(spot, ui.round(6), s.hover, 0) }
+            let at = ui.prefs.get(id).to_u64()
+            let label = if at < options.len() { options[at].clone() } else { "" }
+            v.text(ui.font, label, Rect { left: spot.left + ui.px(12), right: spot.right - ui.px(28), ..spot }, s.text, 0)
+            v.glyph(ui.tiny_glyphs, 0xE70D, Rect { left: spot.right - ui.px(28), right: spot.right - ui.px(8), ..spot }, s.dim)
+        }
+        .Button(label) => a.paint_button(v, spot, label, hot, s)
+        .Folder => a.paint_button(v, spot, "Choose…", hot, s)
+        .Accent => {
+            let now = ui.prefs.get(P_ACCENT)
+            for i in 0..ACCENTS {
+                let one = accent_at(i)
+                let c = swatch(ui, r, i)
+                let lit = a.hot == Hit.Swatch(i)
+                if now == i.to_i32() {
+                    v.shape(c.inset(-ui.px(3), -ui.px(3)), c.height(), 0, s.text)
+                } else if lit {
+                    v.shape(c.inset(-ui.px(3), -ui.px(3)), c.height(), 0, s.faint)
+                }
+                v.shape(c, c.height(), if ui.dark { one.1 } else { one.2 }, 0)
+            }
+            let own = swatch(ui, r, ACCENTS)
+            v.shape(own, ui.round(6), s.field, if now == ACCENT_WINDOWS { s.accent } else { s.field_edge })
+            if a.hot == Hit.Swatch(ACCENTS) { v.shape(own, ui.round(6), s.hover, 0) }
+            let dot = Rect { left: own.left + ui.px(10), right: own.left + ui.px(24), ..own }.middle(ui.px(14), ui.px(14))
+            v.shape(dot, dot.height(), accent_of(ACCENT_WINDOWS, ui.system_accent, ui.dark), 0)
+            v.text(ui.small, "From Windows", Rect { left: own.left + ui.px(32), ..own }, s.text, 0)
+            let strip = hue_strip(ui, r)
+            v.hues(strip, ui.pill(strip.height()))
+            if now >= ACCENT_OWN {
+                let (hue, _, _) = to_hsl(now.to_u32() & 0xFF_FFFF)
+                let x = strip.left + (hue / 360.0 * strip.width().to_f32()).to_i32()
+                let size = ui.px(22)
+                let knob = Rect { left: x - size / 2, right: x - size / 2 + size, ..strip.middle(size, size) }
+                v.shape(knob, size, 0xFFFF_FFFF, 0x6000_0000)
+                v.shape(knob.inset(ui.px(4), ui.px(4)), size, s.accent, 0)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn App.paint_button(a: App, v: Canvas, r: Rect, label: str, hot: bool, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    v.shape(r, a.ui.round(6), s.field, s.field_edge)
+    if hot { v.shape(r, a.ui.round(6), s.hover, 0) }
+    v.text(a.ui.font, label, r, s.text, DT_CENTER)
+}
+
+fn App.paint_about(a: App, v: Canvas, r: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    let ui = a.ui
+    v.shape(r, ui.round(7), s.panel, s.panel_edge)
+    let size = ui.px(64)
+    let left = r.left + ui.px(20)
+    v.app_icon(ui, Rect { left, top: r.top + ui.px(20), right: left + size, bottom: r.top + ui.px(20) + size })
+    let words = Rect { left: left + size + ui.px(18), right: r.right - ui.px(16), ..r }
+    v.text(ui.title, "bloodyfiles", Rect { top: r.top + ui.px(22), bottom: r.top + ui.px(54), ..words }, s.text, 0)
+    v.text(ui.font, "A small, fast file explorer for Windows", Rect { top: r.top + ui.px(54), bottom: r.top + ui.px(78), ..words }, s.dim, 0)
+    let facts: Vec<(str, str)> = [("Version", VERSION), ("Memory in use now", format_memory(a.page.memory)), ("Written in", "Blood 0.0.28"), ("Settings are in", settings_file())]
+    let y = r.top + ui.px(106)
+    for f in facts {
+        let line = Rect { left, top: y, right: r.right - ui.px(20), bottom: y + ui.px(26) }
+        v.text(ui.font, f.0, line, s.dim, 0)
+        v.text(ui.font, f.1, Rect { left: line.left + ui.px(150), ..line }, s.text, 0)
+        y += ui.px(27)
+    }
+}
+
+/// `3.4 MB`, always in megabytes.
+pub fn format_memory(bytes: u64) -> str {
+    let tenths = (bytes * 10 + 524_288) / 1_048_576
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// Memory only this program uses, as Task Manager counts it.
+fn memory_in_use() -> u64 needs { Win } {
+    let m = MemoryCounters {}
+    if Win.memory_info(std.u64.MAX, mut m, 96) == 0 { return 0 }
+    m.private_working_set
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changing settings
+// ---------------------------------------------------------------------------------------------
+
+/// Shows Settings: in the tab that already does, or a new one.
+fn open_settings(h: u64) needs { Win, Threads } {
+    let at = std.hot.try_with_box<App, i64>(state_of(h), { a =>
+        for i in 0..a.tabs.len() { if a.tabs[i].path == PAGE { return i.to_i64() } }
+        -1
+    }) ?? -1
+    if at >= 0 { switch_tab(h, at.to_u64()) } else { open_tab(h, PAGE, "", true) }
+}
+
+fn show_page(h: u64, i: u64) needs { Win } {
+    let ui = ui_of(h)
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.page.at = i
+        a.page.scroll = 0
+        a.page.focus = -1
+        true
+    })
+    // Picking a page ends the search.
+    let _ = Win.set_window_text(ui.search, wide(""))
+    if i == PAGE_ABOUT { update_about(h) }
+    redraw(h)
+    // Painting also finds where the new page's buttons are.
+    let _ = Win.update_window(h)
+}
+
+/// Measures the memory again, every second and a half while About is open.
+fn update_about(h: u64) needs { Win } {
+    let bytes = memory_in_use()
+    let shown = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.page.memory = bytes
+        a.ui.page && a.page.at == PAGE_ABOUT
+    }) ?? false
+    if !shown { return }
+    redraw(h)
+    let _ = Win.set_timer(h, TIMER_ABOUT, 1500, 0)
+}
+
+fn pref(h: u64, id: u64) -> i32 needs { Win } { std.hot.try_with_box<App, i32>(state_of(h), { a => a.ui.prefs.get(id) }) ?? 0 }
+
+fn set_pref(h: u64, id: u64, value: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let changed = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let was = a.ui.prefs.get(id)
+        a.ui.prefs.v[id] = value
+        was != value
+    }) ?? false
+    if !changed { return }
+    save_prefs(h)
+    apply(h, match spec_of(id) {
+        .Some(s) => s.effect
+        .None => E_NONE
+    })
+}
+
+/// Settings are written the moment they change, and other open windows take them over.
+fn save_prefs(h: u64) needs { Win, std.Unsafe, std.sys.Fs } {
+    let s = load_settings()
+    let _ = std.hot.try_with_box<App, bool>(state_of(h), { a =>
+        s.prefs = a.ui.prefs
+        s.closed_sections = a.closed_sections
+        s.folder = a.start_folder.clone()
+        true
+    })
+    save_settings(s)
+    let class = wide("bloodyfiles")
+    let other = Win.find_window_after(0, 0, class, 0)
+    while other != 0 {
+        if other != h { let _ = Win.post_message(other, WM_PREFS, 0, 0) }
+        other = Win.find_window_after(0, other, class, 0)
+    }
+}
+
+/// Another window changed a setting.
+fn on_prefs(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let s = load_settings()
+    let differs = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let same = true
+        for i in 0..PREF_COUNT { if a.ui.prefs.get(i) != s.prefs.get(i) { same = false } }
+        a.ui.prefs = s.prefs
+        a.closed_sections = s.closed_sections
+        a.start_folder = s.folder.clone()
+        !same
+    }) ?? false
+    if differs { apply(h, E_LOOK | E_ROWS | E_PLACES | E_PREVIEW) } else { redraw(h) }
+}
+
+/// Redoes whatever a change of settings affects.
+fn apply(h: u64, effect: u32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    if (effect & E_LOOK) != 0 {
+        set_menu_theme(pref(h, P_THEME))
+        dress(h)
+    }
+    if (effect & E_PLACES) != 0 { reload_places(h) }
+    if (effect & (E_LOOK | E_SIZE)) != 0 { on_size(h) }
+    if !on_page(h) {
+        if (effect & E_ROWS) != 0 {
+            let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+                let i = a.current
+                let (key, desc) = a.sort_for(a.tabs[i].path)
+                a.tabs[i].key = key
+                a.tabs[i].desc = desc
+                true
+            })
+            rearrange(h)
+        }
+        if (effect & E_READ) != 0 { refresh(h) }
+        if (effect & E_PREVIEW) != 0 {
+            forget_preview(h)
+            update_status(h)
+        }
+    }
+    redraw(h)
+    redraw(ui_of(h).list)
+}
+
+/// A click, Enter or Space on a setting.
+fn press_setting(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    match id {
+        B_START_FOLDER => {
+            pick_folder(h)
+            return
+        }
+        B_OPEN_FILE => {
+            save_prefs(h)
+            let file = settings_file()
+            open_tab(h, parent_path(file) ?? "C:\\", leaf_name(file), true)
+            return
+        }
+        B_RESET_ALL => {
+            if !confirm(h, "Put every setting back to how it was at first?") { return }
+            let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+                a.ui.prefs = Prefs.standard()
+                a.start_folder = ""
+                true
+            })
+            save_prefs(h)
+            apply(h, E_LOOK | E_ROWS | E_PLACES | E_PREVIEW)
+            return
+        }
+        _ => {}
+    }
+    let .Some(s) = spec_of(id) else { return }
+    let now = pref(h, id)
+    match s.control {
+        .Switch => set_pref(h, id, 1 - now)
+        .Choice(options) => {
+            let items: Vec<(i32, str)> = []
+            for i in 0..options.len() { items.push((i.to_i32() + 1, options[i].clone())) }
+            let picked = show_menu(h, items, [now + 1], .Setting(id))
+            if picked <= 0 { return }
+            set_pref(h, id, picked - 1)
+            // Starting in a folder of your choice needs a folder.
+            if id == P_START && picked == 3 {
+                let none = std.hot.try_with_box<App, bool>(state_of(h), { a => a.start_folder.is_empty() }) ?? false
+                if none { pick_folder(h) }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn undo_setting(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    if spec_of(id) is .Some(s) { set_pref(h, id, s.start) }
+}
+
+fn pick_folder(h: u64) needs { Win, std.sys.Fs } {
+    let from = std.hot.try_with_box<App, str>(state_of(h), { a => a.start_folder.clone() }) ?? ""
+    start_job(h, Job { verb: "pick", arg: "$h", paths: if from.is_empty() { [] } else { [move from] } })
+}
+
+/// The helper's window sent back the folder that was chosen.
+fn on_folder_picked(h: u64, path: str) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    if !is_folder(path) { return }
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.start_folder = path.clone()
+        a.ui.prefs.v[P_START] = 2
+        true
+    })
+    save_prefs(h)
+    redraw(h)
+}
+
+/// Follows the pointer along the color strip.
+fn slide_hue(h: u64, x: i32) needs { Win } {
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let strip = a.box_of(.Hue)
+        if strip.is_empty() { return false }
+        let at = smaller(larger(x - strip.left, 0), strip.width() - 1)
+        let c = from_hsl(at.to_f32() * 360.0 / strip.width().to_f32(), 0.85, 0.62)
+        a.ui.prefs.v[P_ACCENT] = ACCENT_OWN | (c & 0xFF_FFFF).to_i32()
+        a.ui.recolor()
+        true
+    })
+    redraw(h)
+}
+
+fn grab_hue(h: u64, x: i32) needs { Win } {
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.page.sliding = true
+        true
+    })
+    let _ = Win.set_capture(h)
+    slide_hue(h, x)
+}
+
+/// `true` if the strip was being dragged.
+fn release_hue(h: u64) -> bool needs { Win, std.Unsafe, std.sys.Fs } {
+    let held = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let was = a.page.sliding
+        a.page.sliding = false
+        was
+    }) ?? false
+    if !held { return false }
+    let _ = Win.release_capture()
+    save_prefs(h)
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scrolling and keys
+// ---------------------------------------------------------------------------------------------
+
+fn scroll_page(h: u64, by: i32) needs { Win } {
+    let area = std.hot.try_with_box_mut<App, Rect>(state_of(h), { a =>
+        let l = a.layout()
+        let most = larger(a.scroll.max + 1 - l.view.height(), 0)
+        let to = smaller(larger(a.page.scroll + by, 0), most)
+        if to == a.page.scroll { return Rect {} }
+        a.page.scroll = to;
+        Rect { right: l.bar.right, ..l.view }
+    }) ?? Rect {}
+    if !area.is_empty() {
+        let _ = Win.invalidate(h, area, 0)
+        let _ = Win.update_window(h)
+    }
+}
+
+/// The wheel, over the list of pages or the settings. `false` when the pointer is elsewhere.
+fn wheel_page(h: u64, delta: i32, x: i32) -> bool needs { Win } {
+    let p = Point { x }
+    let _ = Win.screen_to_client(h, mut p)
+    let l = std.hot.try_with_box<App, Layout>(state_of(h), { a => a.layout() }) ?? Layout {}
+    if p.x < l.card.left { return false }
+    if p.x >= l.view.left {
+        scroll_page(h, -delta * 7 / 10)
+        return true
+    }
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        let most = larger(a.ui.px(36) * page_list().len().to_i32() - l.column.height(), 0)
+        a.page.column_scroll = smaller(larger(a.page.column_scroll - delta / 2, 0), most)
+        true
+    })
+    redraw(h)
+    true
+}
+
+/// Moves the keyboard's place on the page, and scrolls to it.
+fn focus_setting(h: u64, step: i32) needs { Win } {
+    let by = std.hot.try_with_box_mut<App, i32>(state_of(h), { a =>
+        let l = a.layout()
+        let n = a.page.cards.len().to_i32()
+        if n == 0 { return 0 }
+        let at: i32 = -1
+        for i in 0..n { if a.page.cards[i.to_u64()].0.to_i64() == a.page.focus { at = i } }
+        at = if at < 0 { 0 } else { smaller(larger(at + step, 0), n - 1) }
+        let (id, r) = a.page.cards[at.to_u64()]
+        a.page.focus = id.to_i64()
+        let pad = a.ui.px(10)
+        if r.top < l.view.top + pad { r.top - l.view.top - pad } else if r.bottom > l.view.bottom - pad { r.bottom - l.view.bottom + pad } else { 0 }
+    }) ?? 0
+    scroll_page(h, by)
+    redraw(h)
+}
+
+/// Keys on the Settings page. `true` when one did something.
+fn page_key(h: u64, k: u64) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let (focus, at, searching, tall) = std.hot.try_with_box_mut<App, (i64, u64, bool, i32)>(state_of(h), { a =>
+        a.page.keys = true;
+        (a.page.focus, a.page.at, !a.query.is_empty(), a.layout().view.height())
+    }) ?? (-1, 0, false, 0)
+    let in_column = focus < 0 && !searching
+    let last = page_list().len() - 1
+    match k {
+        // Tab goes between the list of pages and the settings.
+        0x09 => if in_column { focus_setting(h, 0) } else { leave_settings(h) }
+        0x26 => if in_column { show_page(h, if at == 0 { last } else { at - 1 }) } else { focus_setting(h, -1) }
+        0x28 => if in_column { show_page(h, if at == last { 0 } else { at + 1 }) } else { focus_setting(h, 1) }
+        0x25 | 0x27 => {
+            if in_column {
+                if k == 0x27 { focus_setting(h, 0) }
+            } else if focus < 0 || !step_setting(h, focus.to_u64(), if k == 0x27 { 1 } else { -1 }) {
+                if k == 0x25 { leave_settings(h) }
+            }
+        }
+        0x0D | 0x20 => if focus >= 0 { press_setting(h, focus.to_u64()) } else { focus_setting(h, 0) }
+        0x21 => scroll_page(h, -tall)
+        0x22 => scroll_page(h, tall)
+        0x24 => scroll_page(h, -1_000_000)
+        0x23 => scroll_page(h, 1_000_000)
+        0x1B => { let _ = Win.set_window_text(ui_of(h).search, wide("")) }
+        0x08 => go_back(h, .Back)
+        _ => return false
+    }
+    redraw(h)
+    true
+}
+
+fn leave_settings(h: u64) needs { Win } {
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.page.focus = -1
+        true
+    })
+}
+
+/// Left and Right pick the choice or color beside this one. `false` for settings without any.
+fn step_setting(h: u64, id: u64, by: i32) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let .Some(s) = spec_of(id) else { return false }
+    let n = match s.control {
+        .Choice(options) => options.len().to_i32()
+        .Accent => ACCENTS.to_i32()
+        _ => return false
+    }
+    let now = pref(h, id)
+    if now >= n { now = if by > 0 { -1 } else { n } }
+    set_pref(h, id, smaller(larger(now + by, 0), n - 1))
+    true
+}
