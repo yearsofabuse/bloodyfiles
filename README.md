@@ -12,6 +12,7 @@ Tabs, glass, a preview pane and 75 settings, in one 829 KB program that uses abo
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
 [![829 KB](https://img.shields.io/badge/size-829_KB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
+[![MIT license](https://img.shields.io/badge/license-MIT-6e7781?style=flat-square)](LICENSE)
 
 [Install](#install) · [Features](#features) · [Settings](#settings) · [Shortcuts](#shortcuts) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
 
@@ -159,3 +160,7 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 ## Thanks
 
 To [Blood](https://github.com/anomalyco/blood), the language it's written in, and to [rustyfiles](https://github.com/gelenmedya/rustyfiles), which gave the idea.
+
+## License
+
+[MIT](LICENSE). Use it, change it and share it, as long as you keep the copyright notice.
