@@ -410,3 +410,14 @@ test "folders are only searched once, and mixed ones are noticed" {
     assert !is_inside("C:\\Users\\Mel", done) && !is_inside("C:\\", done) && !is_inside("C:\\", [])
     assert same_parent(["C:\\a\\1", "C:\\a\\2"]) && !same_parent(["C:\\a\\1", "C:\\b\\1"]) && same_parent([])
 }
+
+test "a maximized window starts lower, and nothing else moves" {
+    for page in [false, true] {
+        let a = layout_of(Ui { dpi: 120, page, prefs: Prefs.standard() }, 1600, 900)
+        let b = layout_of(Ui { dpi: 120, page, over: 11, prefs: Prefs.standard() }, 1600, 911)
+        assert a.tabs.top == 0 && b.tabs.top == 11 && b.tabs.height() == a.tabs.height()
+        assert b.address.top == a.address.top + 11 && b.card.top == a.card.top + 11
+        assert b.card.bottom == a.card.bottom + 11 && b.foot.bottom == a.foot.bottom + 11
+        assert b.card.left == a.card.left && b.card.right == a.card.right
+    }
+}

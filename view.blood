@@ -91,6 +91,8 @@ pub struct Ui {
     /// Windows draws the minimise, maximise and close buttons in this corner.
     caption_width: i32 = 0
     caption_height: i32 = 0
+    /// How much of the window's top is off the screen, which only happens when it's maximized.
+    over: i32 = 0
 }
 
 pub struct Tab {
@@ -342,7 +344,7 @@ fn by_width(ui: Ui, id: u64, narrow: i32, normal: i32, wide: i32) -> i32 {
 
 pub fn layout_of(ui: Ui, w: i32, h: i32) -> Layout {
     let gap = ui.px(8)
-    let tabs = Rect { right: w, bottom: ui.px(42) }
+    let tabs = Rect { top: ui.over, right: w, bottom: ui.over + ui.px(42) }
     let nav = Rect { top: tabs.bottom, right: w, bottom: tabs.bottom + ui.px(46) }
     let side_w = if ui.prefs.on(P_SIDE) && w >= ui.px(620) { by_width(ui, P_SIDE_WIDTH, 190, 232, 300) } else { 0 }
     let field = Rect { left: gap + ui.px(38) * 4 + ui.px(4), top: nav.top + ui.px(5), right: w - gap, bottom: nav.bottom - ui.px(6) }
@@ -528,7 +530,7 @@ pub fn App.paint_row_state(a: App, v: Canvas, r: Rect, hit: Hit, open: bool, foc
 
 fn App.paint_tabs(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, std.Unsafe } {
     let ui = a.ui
-    let line = Rect { top: ui.px(6), bottom: ui.px(38) }
+    let line = Rect { top: l.tabs.top + ui.px(6), bottom: l.tabs.top + ui.px(38) }
     let toggle = Rect { left: ui.px(8), right: ui.px(42), ..line }
     a.paint_state(v, toggle, ui.round(7), .SideToggle, false, s)
     v.glyph(ui.glyphs, 0xE90C, toggle, s.text)

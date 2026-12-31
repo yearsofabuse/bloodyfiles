@@ -1814,12 +1814,14 @@ fn on_size(h: u64) needs { Win, Gfx } {
     let _ = Win.get_window_rect(h, mut frame)
     let corner = Point { x: r.right }
     let _ = Win.client_to_screen(h, mut corner)
+    let over = if Win.is_zoomed(h) != 0 { frame_size(h) } else { 0 }
     let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.ui.over = over
         a.width = r.right
         a.height = r.bottom
         a.side_scroll = 0
         a.ui.caption_width = larger(corner.x - (frame.left + buttons.left), 0)
-        a.ui.caption_height = larger(frame.top + buttons.bottom - corner.y, 0)
+        a.ui.caption_height = larger(frame.top + buttons.bottom - corner.y, 0) + over
         true
     })
     place_children(h)
@@ -1974,13 +1976,15 @@ pub fn wnd_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
 
 fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Com, Threads, std.Unsafe, std.sys.Fs } {
     match m {
-        // WM_NCCALCSIZE: no title bar, so the tabs start at the very top. The other edges stay.
+        // WM_NCCALCSIZE: no title bar, so the tabs start at the very top. The other edges stay. Windows
+        // only finds its own buttons when nothing at all is cut off the top, even in a maximized window,
+        // whose top edge hangs off the screen. The layout starts lower there instead.
         0x0083 if w != 0 => {
             let p = std.ffi.MutPtr.from_raw<Rect>(l.to_u64())
             let top = p.read().top
             let answer = Win.def_window_proc(h, m, w, l)
             if answer != 0 { return answer }
-            p.write(Rect { top: if Win.is_zoomed(h) != 0 { top + frame_size(h) } else { top }, ..p.read() })
+            p.write(Rect { top, ..p.read() })
         }
         0x0084 => return hit_frame(h, w, l)
         0x02A2 => {

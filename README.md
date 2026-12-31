@@ -8,7 +8,7 @@
 
 Tabs, fast search, glass, a preview pane and 76 settings, in one 882 KB program that uses about 3.5 MB of memory.
 
-[![Version 0.4.0](https://img.shields.io/badge/version-0.4.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 0.4.1](https://img.shields.io/badge/version-0.4.1-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
 [![882 KB](https://img.shields.io/badge/size-882_KB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)

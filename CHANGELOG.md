@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 (2026-12-31)
+
+- Fixed the minimize, restore and close buttons doing nothing in a maximized window ([#4](https://github.com/yearsofabuse/bloodyfiles/issues/4))
+
 ## 0.4.0 (2026-12-31)
 
 Search.
