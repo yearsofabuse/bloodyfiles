@@ -909,28 +909,8 @@ fn on_search(h: u64) needs { Win, std.Unsafe } {
 // Menus
 // ---------------------------------------------------------------------------------------------
 
-/// Shows a menu at the pointer, or under a button, and answers what was picked. `on` get a tick.
-fn show_menu(h: u64, items: Vec<(i32, str)>, on: Vec<i32>, under: Hit) -> i32 needs { Win } {
-    let m = Win.create_popup_menu()
-    for i in items {
-        let ticked = on.contains(i.0)
-        let _ = Win.append_menu(m, if i.0 == 0 { 0x800 } else if ticked { 0x8 } else { 0 }, i.0.to_u64(), wide(i.1))
-    }
-    let p = Point {}
-    let _ = Win.get_cursor_pos(mut p)
-    let button = std.hot.try_with_box<App, Rect>(state_of(h), { a => a.box_of(under) }) ?? Rect {}
-    if !button.is_empty() {
-        p = Point { x: button.left, y: button.bottom + 3 }
-        let _ = Win.client_to_screen(h, mut p)
-    }
-    let _ = Win.set_foreground_window(h)
-    let picked = Win.track_popup_menu(m, 0x102, p.x, p.y, h, 0)
-    let _ = Win.destroy_menu(m)
-    picked
-}
-
 fn new_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
-    let picked = show_menu(h, [(CMD_NEW_FOLDER, "&Folder\tCtrl+Shift+N"), (CMD_NEW_FILE, "&Text file")], [], .Tool(CMD_NEW))
+    let picked = show_commands(h, [(CMD_NEW_FOLDER, "&Folder\tCtrl+Shift+N"), (CMD_NEW_FILE, "&Text file")], .Tool(CMD_NEW))
     run_command(h, picked)
 }
 
@@ -994,7 +974,7 @@ fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std
         items.push((CMD_PROPERTIES, "P&roperties\tAlt+Enter"))
         items.push((CMD_MORE, "More options…"))
     }
-    run_command(h, show_menu(h, items, [], under))
+    run_command(h, show_commands(h, items, under))
 }
 
 fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
@@ -1067,7 +1047,7 @@ fn place_menu(h: u64, i: u64) needs { Win, Threads, std.Unsafe, std.sys.Fs } {
     let items: Vec<(i32, str)> = [(CMD_OPEN, "&Open"), (CMD_OPEN_TAB, "Open in new &tab"), (CMD_TERMINAL, "Open in Ter&minal")]
     if pinned { items.push((CMD_UNPIN, "&Unpin")) }
     items.push((CMD_PROPERTIES, "P&roperties"))
-    match show_menu(h, items, [], .None) {
+    match show_commands(h, items, .None) {
         CMD_OPEN => go(h, path, "", .New)
         CMD_OPEN_TAB => open_beside(h, path)
         CMD_TERMINAL => start_job(h, Job { verb: "terminal", arg: move path, paths: [] })
@@ -2083,13 +2063,27 @@ fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Co
             if !on_page(h) || !wheel_page(h, delta, low(l)) { scroll_side(h, delta) }
         }
         0x007B => if w == ui_of(h).list {
-            let full = pref(h, P_FULL_MENU) == 1
+            // Shift and a right-click asks for everything, as elsewhere in Windows. -1 is the keyboard,
+            // where Shift is already part of Shift+F10.
+            let full = pref(h, P_FULL_MENU) == 1 || (l != -1 && Win.get_key_state(0x10) < 0)
             if full && ui_of(h).found {
                 let (paths, _) = selected_paths(h)
                 full = paths.len() > 0 && same_parent(paths)
             }
             if full { run_command(h, CMD_MORE) } else { list_menu(h, .None) }
         }
+        // WM_MEASUREITEM and WM_DRAWITEM, for a menu's rows, and WM_MENUCHAR.
+        0x002C if w == 0 => {
+            measure_menu_row(h, l)
+            return 1
+        }
+        0x002B if w == 0 => {
+            draw_menu_row(h, l)
+            return 1
+        }
+        // WM_ENTERIDLE, while a menu is open.
+        0x0121 if w == 2 => dress_menu(h, l.to_u64())
+        0x0120 => return menu_char(h, w) ?? Win.def_window_proc(h, m, w, l)
         0x0113 => on_timer(h, w)
         WM_LISTED => on_listed(h, w)
         WM_SEARCHING => return on_searching(h, w, l.to_u64())
@@ -2481,7 +2475,7 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
         query: "", home: home_folder(), looked: 0, hunters: 0, results_id: 0, cut_short: false, stopped: false, clicked: 0, page: Page {}, start_folder: settings.folder.clone(), closed_groups: 0, closed_sections: settings.closed_sections
         sorts: settings.sorts.clone(), closed_tabs: [], may_rename: false, downloads: known_folder(DOWNLOADS_FOLDER) ?? "", preview: Preview {}, drop: .None, drag: Drag {}, select_next: [], rename_next: false, renaming: ""
         places: load_places(settings.pins, settings.prefs), pins: settings.pins.clone(), kinds: Map.new(), icons: Map.new()
-        icons_asked: Set.new(), top_hits: [], tool_hits: [], side_hits: [], hot: .None, address_open: false, search_open: false
+        icons_asked: Set.new(), top_hits: [], tool_hits: [], side_hits: [], hot: .None, menu: Menu {}, address_open: false, search_open: false
         selected: 0, selected_bytes: 0, can_paste: false, scroll: ScrollInfo {}, grab: -1, cut: Point {}, side_scroll: 0, side_height: 0, width: 0, height: 0
     }
     let state = std.hot.box_new<App>(move app)

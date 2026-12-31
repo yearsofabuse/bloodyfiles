@@ -255,6 +255,11 @@ pub fn Canvas.text(v: Canvas, font: u64, s: str, r: Rect, c: u32, flags: u32) ne
     v.words(font, wide(s), r, c, DT_LINE | flags)
 }
 
+/// One line where `&` underlines the letter after it, or with `lines` off only leaves itself out.
+pub fn Canvas.label(v: Canvas, font: u64, s: str, r: Rect, c: u32, lines: bool) needs { Win, Gfx, std.Unsafe } {
+    v.words(font, wide(s), r, c, if lines { 0x8024 } else { 0x10_8024 })
+}
+
 /// Several lines, broken between words. The last one that fits ends in `…`.
 pub fn Canvas.lines(v: Canvas, font: u64, s: str, r: Rect, c: u32, flags: u32) needs { Win, Gfx, std.Unsafe } {
     v.words(font, wide(s), r, c, 0xA810 | flags)

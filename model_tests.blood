@@ -421,3 +421,21 @@ test "a maximized window starts lower, and nothing else moves" {
         assert b.card.left == a.card.left && b.card.right == a.card.right
     }
 }
+
+test "menus know their keys, ticks and letters" {
+    let m = menu_of([(1, "&Open\tEnter"), (0, ""), (8, "P&in to sidebar"), (9, "More…")], [8], false)
+    assert m.rows.len() == 4 && m.column
+    assert m.rows[0].text == "&Open" && m.rows[0].keys == "Enter" && !m.rows[0].ticked
+    assert m.rows[1].text == "" && m.rows[1].glyph == 0 && !m.rows[1].ticked
+    assert m.rows[2].ticked && m.rows[2].keys == ""
+    assert m.row_for(79) == .Some((0, true)) && m.row_for(111) == .Some((0, true)) && m.row_for(105) == .Some((2, true))
+    assert m.row_for(112) == .None && m.row_for(38) == .None && m.row_for(109) == .Some((3, true))
+    let choices = menu_of([(1, "Light"), (2, "Mica"), (3, "Mica Alt")], [1], false)
+    assert choices.row_for(108) == .Some((0, true)) && choices.row_for(109) == .Some((1, false))
+    choices.lit = .Some(1)
+    assert choices.row_for(109) == .Some((2, false))
+    choices.lit = .Some(2)
+    assert choices.row_for(109) == .Some((1, false))
+    assert !menu_of([(1, "a")], [], false).column && menu_of([(1, "a")], [], true).column
+    assert menu_of([(1, "Nothing & more&")], [], false).row_for(120) == .None
+}

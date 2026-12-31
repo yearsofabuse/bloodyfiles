@@ -6,11 +6,11 @@
 
 **A small, native file explorer for Windows 11, written in [Blood](https://github.com/anomalyco/blood).**
 
-Tabs, fast search, glass, a preview pane and 76 settings, in one 882 KB program that uses about 3.5 MB of memory.
+Tabs, fast search, glass, a preview pane and 76 settings, in one 893 KB program that uses about 3.5 MB of memory.
 
-[![Version 0.4.1](https://img.shields.io/badge/version-0.4.1-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 0.5.0](https://img.shields.io/badge/version-0.5.0-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
-[![882 KB](https://img.shields.io/badge/size-882_KB-2ea043?style=flat-square)](#small-on-purpose)
+[![893 KB](https://img.shields.io/badge/size-893_KB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
 [![MIT license](https://img.shields.io/badge/license-MIT-6e7781?style=flat-square)](LICENSE)
 
@@ -22,14 +22,14 @@ Tabs, fast search, glass, a preview pane and 76 settings, in one 882 KB program 
 
 ## Small on purpose
 
-| | bloodyfiles 0.4.0 |
+| | bloodyfiles 0.5.0 |
 |:--|--:|
 | Memory in a normal folder | **3.5 MB** |
-| Memory in a folder of 100,000 files | **12.3 MB** |
-| Memory while searching the whole PC | **4.6 MB** |
+| Memory in a folder of 100,000 files | **12.1 MB** |
+| Memory while searching the whole PC | **5 to 8 MB** |
 | Time to open those 100,000 files | **0.2 to 0.35 s** |
 | CPU while idle | **0 ms** |
-| Program size | **882 KB** |
+| Program size | **893 KB** |
 
 Measured on one Windows 11 PC. Memory is the private working set. The highest reading was about 30 MB, after refreshing those 100,000 files 18 times with every one of them selected.
 
@@ -59,6 +59,7 @@ Get-FileHash bloodyfiles.exe
 - **Search by keywords, or go to a path.** One box does both, for this folder or the whole PC. [More below](#search).
 - **A sidebar that's yours.** Pin folders, see how full each drive is, and hide what you don't use.
 - **Stays up to date.** Changes from other programs show up as they happen.
+- **Menus that match.** Right-click for the things you use most. Hold <kbd>Shift</kbd> for Windows' full menu, with everything other programs add.
 - **Looks at home on Windows 11.** Glass, Mica or solid, in light, dark or black, with any accent color.
 - **Stays on your PC.** There's no networking code, so no telemetry and no update checks.
 
@@ -130,6 +131,7 @@ Shortcuts, Advanced and About make up the other three.
 | <kbd>Ctrl</kbd> + <kbd>H</kbd> | Show or hide hidden files |
 | <kbd>Alt</kbd> + <kbd>P</kbd> | Show or hide the preview |
 | <kbd>Alt</kbd> + <kbd>Enter</kbd> | Properties |
+| <kbd>Shift</kbd> + right-click | Windows' full right-click menu |
 
 The rest are in Settings, under Shortcuts.
 
@@ -157,7 +159,8 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 | File | What's in it |
 |:--|:--|
 | `main.blood` | Starts the window or a helper job |
-| `app.blood` | Messages, navigation, selection, menus and keys |
+| `app.blood` | Messages, navigation, selection, commands and keys |
+| `menus.blood` | How menus look, and typing a letter in one |
 | `view.blood` | Layout and everything around the file list |
 | `rows.blood` | How the list's rows look |
 | `draw.blood` | Shapes, text and icons with real transparency |

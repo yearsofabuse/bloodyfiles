@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 (2026-12-31)
+
+- Menus match the app: its colors, corners, icons and accent, in every theme ([#2](https://github.com/yearsofabuse/bloodyfiles/issues/2))
+- Shift+right-click opens Windows' full menu, which "More options…" still does too
+
 ## 0.4.1 (2026-12-31)
 
 - Fixed the minimize, restore and close buttons doing nothing in a maximized window ([#4](https://github.com/yearsofabuse/bloodyfiles/issues/4))

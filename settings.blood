@@ -178,7 +178,7 @@ pub fn specs() -> Vec<Spec> {
         choice(1, P_THEME, "theme", 0xE793, "Theme", "Black turns pixels off on an OLED screen.", ["Match Windows", "Light", "Dark", "Black"], 0, E_LOOK)
         choice(1, P_MATERIAL, "material", 0xE81E, "Window background", "Automatic is glass, or Mica with the light theme.", ["Automatic", "Glass", "Mica", "Mica Alt", "Solid"], 0, E_LOOK)
         Spec { id: P_ACCENT, key: "accent", page: 1, icon: 0xE790, title: "Accent color", note: "For selected files, icons and switches. Pick one, or slide to any other.", control: .Accent, start: 0, effect: E_LOOK }
-        switch(1, P_TINT, "tint", 0xE771, "Colorful icons", "Draw the sidebar and toolbar icons in the accent color.", 1, E_NONE)
+        switch(1, P_TINT, "tint", 0xE771, "Colorful icons", "Draw the sidebar, toolbar and menu icons in the accent color.", 1, E_NONE)
         choice(1, P_CORNERS, "corners", 0xE9A6, "Corners", "How round buttons, rows and the window are.", ["Round", "Slightly round", "Square"], 0, E_LOOK)
         choice(1, P_FONT, "font", 0xE8D2, "Font", "Text previews always use Consolas.", ["Segoe UI Variable", "Segoe UI", "Bahnschrift", "Cascadia Mono", "Trebuchet MS", "Verdana"], 0, E_LOOK)
         choice(1, P_ZOOM, "zoom", 0xE8E9, "Size", "Makes text, icons and spacing smaller or bigger.", ["80%", "90%", "100%", "110%", "125%", "150%"], 2, E_LOOK)
@@ -250,7 +250,7 @@ pub fn specs() -> Vec<Spec> {
         choice(7, P_BACKSPACE, "backspace", 0xE72B, "Backspace", "", ["Goes up a folder", "Goes back", "Does nothing"], 0, E_NONE)
         choice(7, P_SEARCH, "search", 0xE721, "Enter in the search box searches", "Typing alone only narrows down the files in front of you.", ["This folder and the ones inside it", "The whole PC"], 0, E_NONE)
         choice(7, P_TYPING, "typing", 0xE765, "Typing in the list", "Start typing a name with the files in front of you.", ["Jumps to the name", "Filters the list"], 0, E_NONE)
-        switch(7, P_FULL_MENU, "full_menu", 0xE712, "Windows' own right-click menu", "It has everything other programs add, but takes longer to open.", 0, E_NONE)
+        switch(7, P_FULL_MENU, "full_menu", 0xE712, "Windows' own right-click menu", "Opens slower. Shift+right-click always shows it.", 0, E_NONE)
 
         choice(8, P_DRAG, "drag", 0xE8DE, "Dragging files", "File Explorer moves within a drive and copies between drives.", ["Like File Explorer", "Always moves", "Always copies", "Asks every time"], 0, E_NONE)
         choice(8, P_REST, "rest", 0xE7C9, "Hold files over a tab or folder", "It opens after a moment, so you can drop them deeper.", ["Opens tabs", "Opens both", "Does nothing"], 0, E_NONE)
@@ -277,6 +277,7 @@ pub fn specs() -> Vec<Spec> {
         keys("Copy as text", "Ctrl + Shift + C")
         keys("Delete, or delete for good", "Delete, Shift + Delete")
         keys("Properties", "Alt + Enter")
+        keys("Windows' full right-click menu", "Shift + right-click")
         keys("Show or hide hidden files", "Ctrl + H")
         keys("Show or hide the preview", "Alt + P")
         keys("Open Settings", "Ctrl + ,")

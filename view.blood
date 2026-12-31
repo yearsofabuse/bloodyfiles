@@ -202,6 +202,7 @@ pub struct App {
     tool_hits: Vec<HitBox>
     side_hits: Vec<HitBox>
     hot: Hit
+    menu: Menu
     address_open: bool
     search_open: bool
     selected: u64
@@ -228,6 +229,8 @@ pub struct Skin {
     /// Behind everything. Fully see-through when Windows draws glass there.
     base: u32
     card: u32
+    /// Behind a menu. Solid, so what's below it can't be read through it.
+    menu: u32
     card_edge: u32
     field: u32
     field_edge: u32
@@ -261,6 +264,7 @@ pub fn skin_of(ui: Ui) -> Skin {
         Skin {
             base: if ui.glass { 0 } else if black { 0xFF00_0000 } else { 0xFF17_1719 }
             card: if ui.glass { 0xA011_1114 } else if black { 0xFF09_090B } else { 0xFF1E_1E21 }
+            menu: if black { 0xFF14_1417 } else { 0xFF29_292D }
             card_edge: 0x1CFF_FFFF, field: 0x12FF_FFFF, field_edge: 0x20FF_FFFF, typing: 0xFF2A_2A2F, hover: 0x16FF_FFFF
             active: 0x22FF_FFFF, active_edge: 0x30FF_FFFF, select: 0x4600_0000 | c, line: 0x1AFF_FFFF
             text: 0xFFF4_F4F6, dim: 0xFFAD_ADB6, faint: 0xFF73_737D, accent: 0xFF00_0000 | c, on_accent: 0xFF1A_1A1E
@@ -270,7 +274,7 @@ pub fn skin_of(ui: Ui) -> Skin {
         Skin {
             // Text on light glass needs some white behind it, or a colorful wallpaper drowns it.
             base: if !ui.glass { 0xFFEF_EFF2 } else if ui.prefs.get(P_MATERIAL) == MATERIAL_GLASS { 0xA0FF_FFFF } else { 0 }
-            card: 0xFFFF_FFFF
+            card: 0xFFFF_FFFF, menu: 0xFFFB_FBFC
             card_edge: 0x1A00_0000, field: 0xFFFF_FFFF, field_edge: 0x2200_0000, typing: 0xFFFF_FFFF, hover: 0x1000_0000
             active: 0x1600_0000 | c, active_edge: 0x3000_0000 | c, select: 0x2800_0000 | c, line: 0x1600_0000
             text: 0xFF1A_1A1E, dim: 0xFF5C_5C66, faint: 0xFFA2_A2AC, accent: 0xFF00_0000 | c, on_accent: 0xFFFF_FFFF

@@ -378,7 +378,8 @@ pub shareable extern service Win {
     fn get_dpi_for_window(h: u64) -> u32 = "GetDpiForWindow"
     fn message_box(h: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
     fn create_popup_menu() -> u64 = "CreatePopupMenu"
-    fn append_menu(m: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn append_drawn(m: u64, flags: u32, id: u64, data: u64) -> i32 = "AppendMenuW"
+    fn set_menu_info(m: u64, info: MenuInfo) -> i32 = "SetMenuInfo"
     fn track_popup_menu(m: u64, flags: u32, x: i32, y: i32, h: u64, params: u64) -> i32 = "TrackPopupMenuEx"
     fn destroy_menu(m: u64) -> i32 = "DestroyMenu"
 
@@ -400,6 +401,7 @@ pub shareable extern service Win {
     fn begin_paint(h: u64, mut ps: PaintStruct) -> u64 = "BeginPaint"
     fn end_paint(h: u64, ps: PaintStruct) -> i32 = "EndPaint"
     fn get_dc(h: u64) -> u64 = "GetDC"
+    fn get_window_dc(h: u64) -> u64 = "GetWindowDC"
     fn release_dc(h: u64, dc: u64) -> i32 = "ReleaseDC"
     fn create_compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC"
 
@@ -413,6 +415,8 @@ pub shareable extern service Win {
 
 
 
+    fn frame_rect(dc: u64, r: Rect, brush: u64) -> i32 = "FrameRect"
+    fn create_brush(c: u32) -> u64 = "CreateSolidBrush"
     fn get_stock_object(i: i32) -> u64 = "GetStockObject"
     fn set_dc_brush_color(dc: u64, c: u32) -> u32 = "SetDCBrushColor"
 

@@ -1,7 +1,7 @@
 /// bloodyfiles: a small, native Windows file explorer.
 Package {
     name: "bloodyfiles"
-    version: "0.4.1"
+    version: "0.5.0"
     entry: "bloodyfiles.main"
     windows: Windows { icon: "bloodyfiles.ico", product: "bloodyfiles", description: "bloodyfiles file explorer" }
     ffi: .Some { value: Ffi {
@@ -33,6 +33,7 @@ Package {
             "CreatePopupMenu",
             "CreateProcessW",
             "CreateRectRgn",
+            "CreateSolidBrush",
             "CreateThread",
             "CreateWindowExW",
             "DefWindowProcW",
@@ -62,6 +63,7 @@ Package {
             "FindNextChangeNotification",
             "FindNextFileW",
             "FindWindowExW",
+            "FrameRect",
             "GdiAlphaBlend",
             "GdiFlush",
             "GetClientRect",
@@ -95,6 +97,7 @@ Package {
             "GetTickCount64",
             "GetTimeFormatEx",
             "GetVolumeInformationW",
+            "GetWindowDC",
             "GetWindowLongPtrW",
             "GetWindowRect",
             "GetWindowTextW",
@@ -160,6 +163,7 @@ Package {
             "SetFocus",
             "SetForegroundWindow",
             "SetLayeredWindowAttributes",
+            "SetMenuInfo",
             "SetStretchBltMode",
             "SetTextColor",
             "SetTimer",
