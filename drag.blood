@@ -77,15 +77,22 @@ struct DropTable {
 fn drag_out(h: u64) needs { Win, Shell, Com, Threads, std.Unsafe } {
     let (paths, _) = selected_paths(h)
     if paths.len() == 0 { return }
+    // Files from many folders, as a search finds, are given by their place under the desktop, which
+    // everything is under. Windows writes that one as an empty list.
+    let together = same_parent(paths)
     let folder: u64 = 0
-    if Shell.parse_name(wide(parent_path(paths[0]) ?? ""), 0, mut folder, 0, 0) < 0 { return }
+    if !together {
+        folder = Win.co_task_mem_alloc(8)
+        if folder == 0 { return }
+        std.ffi.MutPtr.from_raw<u64>(folder).write(0)
+    } else if Shell.parse_name(wide(parent_path(paths[0]) ?? ""), 0, mut folder, 0, 0) < 0 { return }
     let whole: Vec<u64> = []
     let names: Vec<u64> = []
     for p in paths {
         let id: u64 = 0
         if Shell.parse_name(wide(p), 0, mut id, 0, 0) < 0 { continue }
         whole.push(id)
-        names.push(Shell.last_id(id))
+        names.push(if together { Shell.last_id(id) } else { id })
     }
     let data: u64 = 0
     let made = names.len() > 0 && Shell.create_data(folder, names.len().to_u32(), names, 0, IID_DATA_OBJECT, mut data) >= 0
@@ -257,19 +264,19 @@ fn App.drop_path(a: App, d: Drop) -> str needs { Win, std.Unsafe } {
     let here = a.tabs[a.current].path.clone()
     match d {
         .None => ""
-        .Here => if a.listing.error == 0 { here } else { "" }
+        .Here => if a.listing.error == 0 { shown_folder(here) } else { "" }
         .Row(r) => match a.listing.entry_at(r) {
-            .Some(e) => join_path(a.listing.path, a.listing.name(e))
+            .Some(e) => a.listing.full(e)
             .None => ""
         }
         .On(hit) => match hit {
             .Place(i) => if i < a.places.len() { a.places[i].path.clone() } else { "" }
-            .Tab(i) => if i < a.tabs.len() && a.tabs[i].path != PAGE { a.tabs[i].path.clone() } else { "" }
+            .Tab(i) => if i < a.tabs.len() { shown_folder(a.tabs[i].path) } else { "" }
             .Crumb(i) => {
-                let parts = crumbs(here)
+                let parts = crumbs_of(here)
                 if i < parts.len() { parts[i].path.clone() } else { "" }
             }
-            .Up => parent_path(here) ?? ""
+            .Up => path_above(here) ?? ""
             .Home => home_folder()
             .Bin => BIN
             _ => ""

@@ -1,0 +1,571 @@
+/// Finding files by keywords, in a folder and everything inside it or on the whole PC. A search is
+/// shown in a tab, and its "path" says what to look for and where. So going back, refreshing and
+/// reopening tabs work on it as they do on a folder.
+namespace bloodyfiles
+
+pub struct Search {
+    /// Where the search was started.
+    folder: str
+    /// On every drive, not only in that folder.
+    everywhere: bool
+    words: str
+}
+
+/// The end of a sentence about its results.
+pub fn Search.where_text(s: Search) -> str { if s.everywhere { "on this PC" } else { "in ${leaf_name(s.folder)}" } }
+
+/// No real path starts like this.
+pub fn is_search(path: str) -> bool { path.starts_with("|find|") }
+
+pub fn Search.path(s: Search) -> str { "|find|${if s.everywhere { "pc" } else { "in" }}|${s.folder}|${s.words}" }
+
+pub fn search_of(path: str) -> Option<Search> {
+    if !is_search(path) { return .None }
+    let from = path.find_from("|", 6) ?? return .None
+    let to = path.find_from("|", from + 1) ?? return .None
+    .Some(Search { folder: sub(path, from + 1, to), everywhere: sub(path, 6, from) == "pc", words: sub(path, to + 1, path.len()) })
+}
+
+/// The folder a tab is about: the one it shows, or the one its search was started in. Nothing for
+/// Settings.
+pub fn near_folder(path: str) -> str {
+    if path == PAGE { return "" }
+    match search_of(path) {
+        .Some(s) => s.folder
+        .None => path.clone()
+    }
+}
+
+/// The folder a tab shows, or nothing when it isn't one that files can be put in.
+pub fn shown_folder(path: str) -> str { if path == PAGE || is_search(path) { "" } else { path.clone() } }
+
+/// Where the Up button goes, if anywhere. From a search, that's the folder it was started in.
+pub fn path_above(path: str) -> Option<str> {
+    if search_of(path) is .Some(s) { return .Some(s.folder) }
+    parent_path(path)
+}
+
+/// The address bar's parts. The first one of a search goes nowhere.
+pub fn crumbs_of(path: str) -> Vec<Crumb> {
+    let .Some(s) = search_of(path) else { return crumbs(path) }
+    let out: Vec<Crumb> = [Crumb { label: "Search", path: "" }]
+    if s.everywhere {
+        out.push(Crumb { label: "This PC", path: "" })
+    } else {
+        for c in crumbs(s.folder) { out.push(Crumb { label: c.label.clone(), path: c.path.clone() }) }
+    }
+    out
+}
+
+/// The path in what was typed, or `.None` when it's keywords. Paths can start at `folder`.
+pub fn typed_path(text: str, folder: str) -> Option<str> {
+    if clean_path(text) is .Some(whole) { return .Some(whole) }
+    if folder.is_empty() || (!text.contains("\\") && !text.contains("/")) { return .None }
+    let rest = text.trim()
+    while rest.starts_with("\\") || rest.starts_with("/") { rest = sub(rest, 1, rest.len()) }
+    clean_path(join_path(folder, rest))
+}
+
+pub fn same_parent(paths: Vec<str>) -> bool {
+    for p in paths { if parent_path(p) != parent_path(paths[0]) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keywords
+// ---------------------------------------------------------------------------------------------
+
+/// Something a name has to contain, in lower case. With `*` or `?` in it, it has to fit the whole
+/// name.
+pub struct Word { units: Vec<u16>, wild: bool }
+
+/// Splits what was typed at its spaces, except between quotes.
+pub fn keywords(typed: [u16]) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let one: Vec<u16> = []
+    let quoted = false
+    let wild = false
+    for i in 0..typed.len() + 1 {
+        let u: u16 = if i < typed.len() { typed[i] } else { 32 }
+        if u == '"' {
+            quoted = !quoted
+        } else if i == typed.len() || (u == ' ' && !quoted) {
+            if one.len() > 0 { out.push(Word { units: std.mem.take(mut one), wild }) }
+            wild = false
+        } else {
+            if u == '*' || u == '?' { wild = true }
+            one.push(u)
+        }
+    }
+    out
+}
+
+/// Whether a name, in lower case, has all the words. Their order doesn't matter.
+pub fn fits(fold: [u16], from: u64, to: u64, words: Vec<Word>) -> bool {
+    for w in words {
+        let ok = if w.wild { fits_pattern(fold, from, to, w.units) } else { contains_units(fold, from, to, w.units) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// `*` stands for anything and `?` for one character.
+fn fits_pattern(fold: [u16], from: u64, to: u64, pattern: [u16]) -> bool {
+    let i = from
+    let p: u64 = 0
+    // Where the last `*` was, and how much of the name it covers so far.
+    let star = std.u64.MAX
+    let covered = from
+    while i < to {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = p
+            covered = i
+            p += 1
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == fold[i]) {
+            i += 1
+            p += 1
+        } else {
+            if star == std.u64.MAX { return false }
+            covered += 1
+            i = covered
+            p = star + 1
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Looking, on threads of its own
+// ---------------------------------------------------------------------------------------------
+
+/// The window answers whether to go on: 0 to stop, 1 to go on, and 2 to keep new files back while
+/// someone is clicking or typing. wparam is the search's number, lparam how many more folders are
+/// done.
+pub const WM_SEARCHING: u32 = 0x800B
+pub const WM_FOUND: u32 = 0x800C
+
+/// More than anyone would read, and little enough to stay small in memory.
+const MOST_FOUND: u64 = 50_000
+
+/// How many threads share a search. Each reads the top folders by itself, and then only its own part
+/// of what's below them, so they never have to talk to each other.
+pub const HUNTERS: u64 = 4
+const SHARED_LEVELS: u64 = 3
+
+/// `part` counts from 0 to `HUNTERS`.
+pub struct FindJob { hwnd: u64, id: u64, part: u64, path: str, home: str, rules: Rules }
+
+/// The files one thread found since its last batch.
+pub struct FoundBatch { id: u64, listing: Listing, last: bool }
+
+struct Hunt {
+    hwnd: u64
+    id: u64
+    part: u64
+    words: Vec<Word>
+    /// Go into Windows' own protected folders.
+    system: bool
+    path: str
+    root: str
+    found: Listing
+    total: u64
+    /// Folders done, and how many of them the window knows about.
+    looked: u64
+    told: u64
+    first: bool
+    stopped: bool
+    /// When the window was last asked, and last sent something.
+    asked: u64
+    sent: u64
+    /// Room for one name in lower case.
+    fold: Vec<u16>
+}
+
+@c_fn("bf_find_thread")
+pub fn find_thread(param: u64) -> u32 {
+    let .Some(job) = std.hot.try_box_into_inner<FindJob>(param) else { return 1 }
+    provide { Win } { find_in_background(move job) }
+    0
+}
+
+fn find_in_background(move job: FindJob) needs { Win } {
+    let .Some(s) = search_of(job.path) else { return }
+    let now = Win.get_tick_count()
+    let root = if s.everywhere { "" } else { s.folder.clone() }
+    let t = Hunt {
+        hwnd: job.hwnd, id: job.id, part: job.part, words: keywords(fold_text(s.words)), system: job.rules.hidden && job.rules.system
+        path: job.path.clone(), root: root.clone(), found: Listing.of_search(job.path, root), total: 0, looked: 0, told: 0, first: true, stopped: false
+        asked: now, sent: now, fold: Vec.filled(260, 0)
+    }
+    // Your own files are the likeliest, so they come before the rest of the drives.
+    let places: Vec<str> = [s.folder.clone()]
+    if s.everywhere {
+        places.push(job.home.clone())
+        for d in search_drives() { places.push(d.clone()) }
+    }
+    let done: Vec<str> = []
+    for p in places {
+        if t.stopped || t.total >= MOST_FOUND { break }
+        if p.is_empty() || is_inside(p, done) { continue }
+        t.search_under(p, done)
+        done.push(p.clone())
+    }
+    // The last files wait until nobody is in the middle of a click.
+    loop {
+        if t.stopped { return }
+        let answer = t.ask()
+        if answer == 0 { return }
+        if answer == 1 { break }
+        // This waits for our own process to end, so it's only ever the time that runs out.
+        let _ = Win.wait_one(std.u64.MAX, 100)
+    }
+    t.send(true)
+}
+
+/// Disks and USB sticks. Network drives and discs could take forever.
+fn search_drives() -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let mask = Win.get_logical_drives()
+    for i in 0..26u32 {
+        if (mask & (1u32 << i)) == 0 { continue }
+        let root = "${sub(letters, i.to_u64(), i.to_u64() + 1)}:\\"
+        let kind = Win.get_drive_type(wide(root))
+        if kind == 2 || kind == 3 { out.push(move root) }
+    }
+    out
+}
+
+/// Whether `path` is one of `places`, or in one.
+pub fn is_inside(path: str, places: Vec<str>) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    for p in places {
+        let top = std.text.ascii_lower_str(p)
+        if low == top || low.starts_with(join_path(top, "")) { return true }
+    }
+    false
+}
+
+fn Hunt.search_under(mut t: Hunt, root: str, done: Vec<str>) needs { Win } {
+    let left: Vec<(str, u64)> = [(root.clone(), 0)]
+    loop {
+        let .Ok(next) = try left.pop() else { return }
+        let level = next.1
+        // The first thread speaks for the folders they all read.
+        let below = t.look_in(next.0, level >= SHARED_LEVELS || t.part == 0)
+        for name in below {
+            let path = join_path(next.0, name)
+            if level + 1 == SHARED_LEVELS && part_of(path) != t.part { continue }
+            if !is_one_of(path, done) { left.push((move path, level + 1)) }
+        }
+        if t.total >= MOST_FOUND || !t.report() { return }
+    }
+}
+
+/// Which thread looks in this folder.
+pub fn part_of(path: str) -> u64 {
+    let sum: u64 = 7
+    for i in 0..path.len() { sum = (sum * 31 + path.byte(i).to_u64()) % 1_000_003 }
+    sum % HUNTERS
+}
+
+fn is_one_of(path: str, places: Vec<str>) -> bool {
+    for p in places { if std.text.eq_ignore_ascii_case(p, path) { return true } }
+    false
+}
+
+/// Answers the names of the folders in this one. If it's `mine`, notes the files that fit as well.
+fn Hunt.look_in(mut t: Hunt, dir: str, mine: bool) -> Vec<str> needs { Win } {
+    let below: Vec<str> = []
+    let data = FindData {}
+    let h = Win.find_first_file(wide_path(join_path(dir, "*")), 1, mut data, 0, 0, 2)
+    if mine { t.looked += 1 }
+    if h == std.u64.MAX {
+        // Folders that can't be opened are passed over, unless it's the very first.
+        let e = Win.get_last_error()
+        if mine && t.looked == 1 && t.part == 0 && e != 2 && e != 18 { t.found.error = e }
+        return below
+    }
+    let noted = false
+    loop {
+        let dot = data.name[0] == '.' && (data.name[1] == 0 || (data.name[1] == '.' && data.name[2] == 0))
+        if !dot {
+            let n: u64 = 0
+            while mine && n < 260 && data.name[n] != 0 {
+                t.fold[n] = data.name[n]
+                n += 1
+            }
+            if n > 0 { let _ = Win.char_lower_buff(mut t.fold, n.to_u32()) }
+            if n > 0 && fits(t.fold, 0, n, t.words) {
+                if !noted { t.found.folders.push(dir.clone()) }
+                noted = true
+                let size = (data.size_hi.to_u64() << 32) | data.size_lo.to_u64()
+                let time = (data.written_hi.to_u64() << 32) | data.written_lo.to_u64()
+                t.found.push(data.name, data.attrs, size, time)
+                t.total += 1
+                if t.total >= MOST_FOUND { break }
+            }
+            if (data.attrs & ATTR_DIR) != 0 && !is_link(data.attrs, data.reserved0) {
+                let guarded = (data.attrs & ATTR_HIDDEN) != 0 && (data.attrs & ATTR_SYSTEM) != 0
+                if !guarded || t.system { below.push(from_wide(data.name)) }
+            }
+        }
+        if Win.find_next_file(h, mut data) == 0 { break }
+    }
+    let _ = Win.find_close(h)
+    below
+}
+
+/// Junctions and symbolic links lead to folders that are found anyway, or round in circles. Other
+/// special folders, like OneDrive's, are real.
+fn is_link(attrs: u32, tag: u32) -> bool { (attrs & 0x400) != 0 && (tag == 0xA000_0003 || tag == 0xA000_000C) }
+
+/// Tells the window how it's going, now and then. `false` when it's time to stop.
+fn Hunt.report(mut t: Hunt) -> bool needs { Win } {
+    let now = Win.get_tick_count()
+    if now - t.asked < 100 { return true }
+    t.asked = now
+    let answer = t.ask()
+    if answer == 0 {
+        t.stopped = true
+        return false
+    }
+    // The first thread soon sends something even if it's nothing, to clear the last folder away.
+    let gap: u64 = if t.total < 1000 { 300 } else { 2000 }
+    if answer == 1 && ((t.first && t.part == 0) || (t.found.entries.len() > 0 && (t.first || now - t.sent >= gap))) {
+        t.send(false)
+        t.sent = now
+    }
+    true
+}
+
+fn Hunt.ask(mut t: Hunt) -> i64 needs { Win } {
+    let more = t.looked - t.told
+    t.told = t.looked
+    Win.send_message(t.hwnd, WM_SEARCHING, t.id, more.to_i64())
+}
+
+fn Hunt.send(mut t: Hunt, last: bool) needs { Win } {
+    let listing = std.mem.replace(mut t.found, Listing.of_search(t.path, t.root))
+    let batch = std.hot.box_new_shared<FoundBatch>(FoundBatch { id: t.id, listing: move listing, last })
+    t.first = false
+    if Win.post_message(t.hwnd, WM_FOUND, batch, 0) == 0 { let _ = std.hot.try_box_drop<FoundBatch>(batch) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// In the window
+// ---------------------------------------------------------------------------------------------
+
+/// Starts the threads for the search in the current tab.
+fn App.start_search(mut a: App, h: u64) needs { Win, Threads } {
+    a.looked = 0
+    a.cut_short = false
+    a.stopped = false
+    a.hunters = HUNTERS
+    for part in 0..HUNTERS {
+        start_thread(Threads.find_thread(), std.hot.box_new_shared<FindJob>(FindJob {
+            hwnd: h, id: a.read_id, part, path: a.tabs[a.current].path.clone(), home: a.home.clone(), rules: a.rules()
+        }))
+    }
+}
+
+/// Whether the current tab's search is still going.
+pub fn App.searching(a: App) -> bool { a.ui.found && a.loading }
+
+/// What the files are narrowed down by. A search has done its own words already, and nobody means
+/// to filter by a path.
+pub fn App.filter(a: App) -> str {
+    if clean_path(a.query).is_some() { return "" }
+    if a.ui.found {
+        if search_of(a.tabs[a.current].path) is .Some(s) { if s.words == a.query.trim() { return "" } }
+    }
+    a.query.clone()
+}
+
+/// Looks for keywords, where Settings or the menu beside the box says.
+fn find_words(h: u64, typed: str) needs { Win, Threads, std.Unsafe } {
+    let folder = near_folder(current_path(h))
+    if folder.is_empty() { folder = home_folder() }
+    let s = Search { folder, everywhere: pref(h, P_SEARCH) == 1, words: typed.trim().clone() }
+    go(h, s.path(), "", .New)
+}
+
+/// Goes back to the folder the search was started in.
+fn leave_search(h: u64) needs { Win, Threads } { if search_of(current_path(h)) is .Some(s) { go(h, s.folder, "", .New) } }
+
+/// Keeps what's been found so far.
+fn stop_search(h: u64) needs { Win, std.Unsafe } {
+    let nothing = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        // With nothing in yet, the list still has the last folder's files.
+        let early = a.results_id != a.read_id
+        if early { a.listing = Listing.of_search(a.tabs[a.current].path, "") }
+        // The threads' next question gets a no, as their number is out of date.
+        a.read_id += 1
+        a.loading = false
+        a.stopped = true
+        early
+    }) ?? false
+    if nothing { show_rows(ui_of(h), 0, false) }
+    redraw(h)
+    redraw(ui_of(h).list)
+}
+
+/// The search asks whether to go on.
+fn on_searching(h: u64, id: u64, more: u64) -> i64 needs { Win } {
+    let ui = ui_of(h)
+    // While something else is using the state, nothing is known, so the search just goes on.
+    let (mine, clicked, area) = std.hot.try_with_box_mut<App, (bool, u64, Rect)>(state_of(h), { a =>
+        if a.read_id != id { return (false, 0, Rect {}) }
+        a.looked += more;
+        (true, a.clicked, a.layout().status)
+    }) ?? (true, 0, Rect {})
+    if !mine { return 0 }
+    if !area.is_empty() { let _ = Win.invalidate(h, area, 0) }
+    // Rows that move between the two clicks of a double-click would open the wrong file.
+    let busy = key_down(1) || Win.get_tick_count() - clicked < 700 || Win.send_message(ui.list, LVM_GETEDITCONTROL, 0, 0) != 0
+    if busy { 2 } else { 1 }
+}
+
+/// Adds files to the results, keeping the selection and whatever is on the screen where they are.
+fn on_found(h: u64, answer: u64) needs { Win, std.Unsafe } {
+    let .Some(got) = std.hot.try_box_into_inner<FoundBatch>(answer) else { return }
+    let ui = ui_of(h)
+    let rows = selected_rows(h)
+    let focus = Win.send_message(ui.list, LVM_GETNEXTITEM, std.u64.MAX, 1)
+    // LVM_GETTOPINDEX
+    let top = Win.send_message(ui.list, 0x1027, 0, 0)
+    let .Some(a) = take(h) else { return }
+    if got.id != a.read_id {
+        put(h, move a)
+        return
+    }
+    let first_batch = a.results_id != got.id
+    a.results_id = got.id
+    if got.last { a.hunters -= 1 }
+    if a.hunters == 0 { a.loading = false }
+    if !first_batch && got.listing.entries.len() == 0 && got.listing.error == 0 {
+        put(h, move a)
+        redraw(h)
+        redraw(ui.list)
+        return
+    }
+    // Rows as files, which keep their numbers when more are added.
+    let picked: Vec<u64> = []
+    let focused = Option<u64>.None
+    let anchor = Option<u64>.None
+    let anchor_row = top
+    if first_batch {
+        a.icons.clear()
+        a.icons_asked.clear()
+        a.listing = std.mem.replace(mut got.listing, Listing.empty())
+    } else {
+        picked = a.entries_on(rows)
+        if focus >= 0 { focused = a.listing.entry_at(focus.to_u64()) }
+        if top > 0 {
+            anchor = a.listing.entry_at(top.to_u64())
+        } else if rows.len() > 0 {
+            anchor_row = rows[0].to_i64()
+            anchor = a.listing.entry_at(rows[0])
+        }
+        a.listing.add(got.listing)
+    }
+    if a.listing.entries.len() >= MOST_FOUND {
+        // Enough. The threads stop once their number is out of date.
+        a.cut_short = true
+        a.loading = false
+        a.read_id += 1
+    }
+    let fold = fold_units(a.listing.names)
+    a.listing.arrange(fold, a.rules(), fold_text(a.filter()), a.bounds())
+    a.fold_groups()
+    let count = a.listing.rows()
+    let first = a.listing.first_file()
+    let picked_rows = a.rows_showing(picked)
+    let focus_row = if focused is .Some(e) { a.row_showing_entry(e) } else { Option<u64>.None }
+    let anchor_now = if anchor is .Some(e) { a.row_showing_entry(e) } else { Option<u64>.None }
+    put(h, move a)
+    let _ = Win.kill_timer(h, TIMER_SLOW)
+    show_rows(ui, count, !first_batch)
+    select_rows(h, picked_rows)
+    if focus_row is .Some(r) { set_state(ui.list, r.to_i64(), 1, 1) } else if first_batch && count > 0 { set_state(ui.list, first, 1, 1) }
+    if anchor_now is .Some(r) {
+        let moved = r.to_i64() - anchor_row
+        let row = Rect {}
+        let _ = Win.send_rect(ui.list, LVM_GETITEMRECT, 0, mut row)
+        // LVM_SCROLL, in pixels
+        if moved != 0 { let _ = Win.send_message(ui.list, 0x1014, 0, moved * row.height().to_i64()) }
+    }
+    update_status(h)
+    redraw(h)
+}
+
+/// After files were deleted, moved or dragged away: takes the ones that are gone out of the results.
+fn drop_missing(h: u64) needs { Win, std.Unsafe } {
+    let rows = selected_rows(h)
+    let .Some(a) = take(h) else { return }
+    let picked: Set<u64> = Set.new()
+    for e in a.entries_on(rows) { let _ = picked.insert(e) }
+    let keep: Vec<Entry> = []
+    let still: Vec<u64> = []
+    let gone: u64 = 0
+    for i in 0..a.listing.entries.len() {
+        // Asking about every one of thousands would take too long. The selected ones matter most.
+        let ask = i < 3000 || picked.contains(i)
+        if ask && path_attributes(a.listing.full(i)).is_none() {
+            gone += 1
+            continue
+        }
+        if picked.contains(i) { still.push(keep.len()) }
+        keep.push(a.listing.entries[i])
+    }
+    if gone == 0 {
+        put(h, move a)
+        return
+    }
+    // The rows are made again before anything else can ask about them.
+    a.listing.entries = move keep
+    let fold = fold_units(a.listing.names)
+    a.listing.arrange(fold, a.rules(), fold_text(a.filter()), a.bounds())
+    a.fold_groups()
+    let count = a.listing.rows()
+    let rows_now = a.rows_showing(still)
+    let ui = a.ui
+    put(h, move a)
+    show_rows(ui, count, true)
+    select_rows(h, rows_now)
+    // The next file down gets the focus, or the last one.
+    let next = if rows.len() > 0 { smaller(rows[0].to_i32(), count.to_i32() - 1) } else { 0 }
+    if count > 0 { set_state(ui.list, next.to_i64(), 1, 1) }
+    update_status(h)
+    redraw(h)
+}
+
+/// The menu beside the search box: where to look, and the way to a path.
+fn scope_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let everywhere = match search_of(current_path(h)) {
+        .Some(s) => s.everywhere
+        .None => pref(h, P_SEARCH) == 1
+    }
+    let items: Vec<(i32, str)> = [
+        (CMD_SEARCH_HERE, "Search this &folder and the ones inside it"), (CMD_SEARCH_PC, "Search the &whole PC"), (0, "")
+        (CMD_TYPE_PATH, "Go to a &path…\tCtrl+L")
+    ]
+    let picked = show_menu(h, items, [if everywhere { CMD_SEARCH_PC } else { CMD_SEARCH_HERE }], under)
+    match picked {
+        CMD_TYPE_PATH => open_address(h)
+        CMD_SEARCH_HERE | CMD_SEARCH_PC => {
+            set_pref(h, P_SEARCH, if picked == CMD_SEARCH_PC { 1 } else { 0 })
+            let typed = window_text(ui_of(h).search)
+            if typed.trim().is_empty() || clean_path(typed).is_some() { open_search(h) } else { find_words(h, typed) }
+        }
+        _ => {}
+    }
+}
+
+/// Goes to the folder a found file is in, and selects it there.
+fn open_location(h: u64) needs { Win, Threads } {
+    let (paths, _) = selected_paths(h)
+    if paths.len() != 1 { return }
+    if parent_path(paths[0]) is .Some(dir) { go(h, dir, leaf_name(paths[0]), .New) }
+}

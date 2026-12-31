@@ -78,7 +78,8 @@ pub const P_ASK_EXTENSION: u64 = 71
 pub const P_NAME_NEW: u64 = 72
 pub const P_TERMINAL: u64 = 73
 pub const P_WATCH: u64 = 74
-pub const PREF_COUNT: u64 = 75
+pub const P_SEARCH: u64 = 75
+pub const PREF_COUNT: u64 = 76
 
 // Buttons on the Settings page. They store nothing, but the page finds them by number too.
 pub const B_START_FOLDER: u64 = 100
@@ -102,7 +103,7 @@ pub const E_READ: u32 = 32
 
 /// The value of every setting. A switch is 0 or 1, and a choice is its place in the list.
 @derive(Copy)
-pub struct Prefs { v: [i32; 75] = [0; 75] }
+pub struct Prefs { v: [i32; 76] = [0; 76] }
 
 pub fn Prefs.get(p: Prefs, id: u64) -> i32 { p.v[id] }
 pub fn Prefs.on(p: Prefs, id: u64) -> bool { p.v[id] != 0 }
@@ -247,6 +248,7 @@ pub fn specs() -> Vec<Spec> {
         choice(7, P_PLACE_TAB, "place_tab", 0xE90C, "Sidebar folders open in", "A middle-click always uses a new tab.", ["This tab", "A new tab"], 0, E_NONE)
         switch(7, P_EMPTY_UP, "empty_up", 0xE74A, "Double-click empty space to go up", "", 0, E_NONE)
         choice(7, P_BACKSPACE, "backspace", 0xE72B, "Backspace", "", ["Goes up a folder", "Goes back", "Does nothing"], 0, E_NONE)
+        choice(7, P_SEARCH, "search", 0xE721, "Enter in the search box searches", "Typing alone only narrows down the files in front of you.", ["This folder and the ones inside it", "The whole PC"], 0, E_NONE)
         choice(7, P_TYPING, "typing", 0xE765, "Typing in the list", "Start typing a name with the files in front of you.", ["Jumps to the name", "Filters the list"], 0, E_NONE)
         switch(7, P_FULL_MENU, "full_menu", 0xE712, "Windows' own right-click menu", "It has everything other programs add, but takes longer to open.", 0, E_NONE)
 
@@ -264,8 +266,10 @@ pub fn specs() -> Vec<Spec> {
         keys("Next or previous tab", "Ctrl + Tab, Ctrl + Shift + Tab")
         keys("Go to a tab by number, or the last one", "Ctrl + 1 to 8, Ctrl + 9")
         keys("Back, forward and up", "Alt + Left, Alt + Right, Alt + Up")
-        keys("Type a path", "Ctrl + L")
-        keys("Filter this folder", "Ctrl + F")
+        keys("Type a path or keywords", "Ctrl + L")
+        keys("Narrow down this folder", "Ctrl + F, then type")
+        keys("Search the folders inside it too", "Ctrl + F, then Enter")
+        keys("Stop a search", "Esc")
         keys("Refresh", "F5")
         keys("New folder", "Ctrl + Shift + N")
         keys("Rename", "F2")

@@ -17,6 +17,8 @@ pub enum Hit {
     Crumb(u64)
     Address
     Search
+    /// The magnifying glass, which opens the menu of where to search.
+    Scope
     ClearSearch
     /// A toolbar button, by the command it runs.
     Tool(i32)
@@ -77,8 +79,11 @@ pub struct Ui {
     hot_row: i64 = -1
     dark: bool = false
     glass: bool = false
-    /// Whether the tab in front shows Settings.
+    /// Whether the tab in front shows Settings, or search results.
     page: bool = false
+    found: bool = false
+    /// What Windows is told the third column is called: "Type", then "Folder".
+    titles: [std.ffi.MutPtr<u16>; 2] = [std.ffi.MutPtr.null<u16>(), std.ffi.MutPtr.null<u16>()]
     prefs: Prefs = Prefs {}
     /// The accent color for this theme, and Windows' own.
     accent: u32 = 0
@@ -150,7 +155,19 @@ pub struct App {
     refresh_due: bool
     /// The change notification handle for the folder shown, or 0.
     watch: u64
+    /// What's in the search box.
     query: str
+    home: str
+    /// About the search shown: how many folders it has been through, whether it found more than it
+    /// keeps, and whether it was stopped.
+    looked: u64
+    /// Threads still looking, and the number of the search the list is showing.
+    hunters: u64
+    results_id: u64
+    cut_short: bool
+    stopped: bool
+    /// When a file was last clicked.
+    clicked: u64
     page: Page
     /// The folder to start in, when that's what Settings says.
     start_folder: str
@@ -545,7 +562,7 @@ fn App.paint_tabs(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, s
         let shows_close = (w > ui.px(80) || (active && w > ui.px(56))) && (closes == 0 || (closes == 1 && active))
         let label = Rect { left: r.left + ui.px(12), right: if shows_close { close.left - ui.px(2) } else { r.right - ui.px(8) }, ..r }
         if w > ui.px(110) {
-            v.glyph(ui.glyphs, if here == PAGE { 0xE713 } else { 0xE8B7 }, Rect { right: label.left + ui.px(18), ..label }, if active { s.icon } else { s.dim })
+            v.glyph(ui.glyphs, if here == PAGE { 0xE713 } else if is_search(here) { 0xE721 } else { 0xE8B7 }, Rect { right: label.left + ui.px(18), ..label }, if active { s.icon } else { s.dim })
             label.left += ui.px(25)
         }
         v.text(ui.font, tab_title(here), label, if active { s.text } else { s.dim }, 0)
@@ -568,8 +585,8 @@ fn App.paint_nav(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, st
     let ui = a.ui
     let can_back = a.tabs[a.current].back.len() > 0
     let can_forward = a.tabs[a.current].forward.len() > 0
-    let can_up = parent_path(a.tabs[a.current].path).is_some()
-    let buttons: Vec<(Hit, u16, bool)> = [(Hit.Back, 0xE72B, can_back), (Hit.Forward, 0xE72A, can_forward), (Hit.Up, 0xE74A, can_up), (Hit.Refresh, 0xE72C, !ui.page)]
+    let can_up = path_above(a.tabs[a.current].path).is_some()
+    let buttons: Vec<(Hit, u16, bool)> = [(Hit.Back, 0xE72B, can_back), (Hit.Forward, 0xE72A, can_forward), (Hit.Up, 0xE74A, can_up), (Hit.Refresh, if a.searching() { 0xE711 } else { 0xE72C }, !ui.page)]
     let x = ui.px(8)
     for b in buttons {
         let r = Rect { left: x, top: l.address.top, right: x + ui.px(34), bottom: l.address.bottom }
@@ -586,11 +603,16 @@ fn App.paint_nav(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, st
     if !a.address_open { a.paint_crumbs(v, l.address.inset(ui.px(8), ui.px(4)), s) }
     let used = a.search_open || !a.query.is_empty()
     v.shape(l.search, round, if a.search_open { s.typing } else { s.field }, if used { s.accent } else { s.field_edge })
-    v.glyph(ui.tiny_glyphs, 0xE721, Rect { left: l.search.left + ui.px(6), right: l.search.left + ui.px(32), ..l.search }, s.dim)
     a.top_hits.push(HitBox { rect: l.search, hit: .Search })
+    let glass = Rect { left: l.search.left + ui.px(4), right: l.search.left + ui.px(32), ..l.search.inset(0, ui.px(4)) }
+    if !ui.page {
+        a.paint_state(v, glass, ui.pill(glass.height()), .Scope, false, s)
+        a.top_hits.push(HitBox { rect: glass, hit: .Scope })
+    }
+    v.glyph(ui.tiny_glyphs, 0xE721, glass, s.dim)
     if !a.search_open {
         let words = Rect { left: l.search.left + ui.px(34), right: l.search.right - ui.px(32), ..l.search }
-        if a.query.is_empty() { v.text(ui.font, if ui.page { "Search settings" } else { "Filter" }, words, s.dim, 0) } else { v.text(ui.font, a.query, words, s.text, 0) }
+        if a.query.is_empty() { v.text(ui.font, if ui.page { "Search settings" } else { "Search" }, words, s.dim, 0) } else { v.text(ui.font, a.query, words, s.text, 0) }
     }
     if !a.query.is_empty() {
         let clear = Rect { left: l.search.right - ui.px(30), right: l.search.right - ui.px(5), ..l.search.inset(0, ui.px(5)) }
@@ -610,7 +632,7 @@ fn App.paint_crumbs(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx
         let place = if a.query.is_empty() { page_list()[a.page.at].1.clone() } else { "Search" };
         [Crumb { label: "Settings", path: "" }, Crumb { label: place, path: "" }]
     } else {
-        crumbs(a.tabs[a.current].path)
+        crumbs_of(a.tabs[a.current].path)
     }
     let arrow = ui.px(16)
     let pad = ui.px(7)
@@ -647,7 +669,14 @@ fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx,
     if !ui.prefs.on(P_TOOLBAR) { return }
     let row = Rect { left: area.left + ui.px(8), top: area.top + ui.px(7), right: area.right - ui.px(8), bottom: area.bottom - ui.px(6) }
     let new = Rect { right: row.left + ui.px(88), ..row }
-    a.tool(v, new, CMD_NEW, 0xE710, "New", true, false, s)
+    if search_of(a.tabs[a.current].path) is .Some(find) {
+        // Nothing can be made among search results, so the button says where they're from instead.
+        let label = if find.everywhere { "Whole PC" } else { "This folder" }
+        new.right = row.left + text_width(v.dc, ui.font, label) + ui.px(62)
+        a.tool(v, new, CMD_SCOPE, 0xE721, label, true, false, s)
+    } else {
+        a.tool(v, new, CMD_NEW, 0xE710, "New", true, false, s)
+    }
     let x = new.right + ui.px(6)
     v.fill(Rect { left: x, top: row.top + ui.px(6), right: x + 1, bottom: row.bottom - ui.px(6) }, s.line)
     x += ui.px(7)
@@ -802,17 +831,35 @@ fn App.paint_preview(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, s
     }
 }
 
+/// How a search is going, or how it went.
+fn App.search_status(a: App) -> str {
+    let all = a.listing.entries.len()
+    let shown = a.listing.order.len()
+    if a.loading {
+        let so_far = if a.listing.found { all } else { 0 }
+        return "Searching… ${format_count(so_far)} found, ${plural(a.looked, "folder", "folders")} checked"
+    }
+    if !a.filter().is_empty() { return "${format_count(shown)} of ${plural(all, "match", "matches")}. Press Enter to search for “${a.query.trim()}”" }
+    let out = if a.cut_short { "The first ${format_count(all)} matches" } else { plural(all, "match", "matches") }
+    if search_of(a.listing.path) is .Some(s) { out.push(" ${s.where_text()}") }
+    if a.stopped { out.push(", stopped early") }
+    if all > shown { out.push(" (${format_count(all - shown)} hidden)") }
+    out
+}
+
 fn App.paint_status(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, std.Unsafe } {
     let ui = a.ui
     if !ui.prefs.on(P_STATUS) { return }
     v.fill(Rect { left: area.left + 1, right: area.right - 1, bottom: area.top + 1, ..area }, s.line)
-    let left = if a.loading && a.listing.path != a.tabs[a.current].path {
+    let left = if a.ui.found && a.listing.error == 0 {
+        a.search_status()
+    } else if a.loading && a.listing.path != a.tabs[a.current].path {
         "Opening…"
     } else if a.listing.error != 0 {
         error_text(a.listing.error)
     } else {
         let shown = a.listing.order.len()
-        if a.query.is_empty() { plural(shown, "item", "items") } else { "${plural(shown, "match", "matches")} for “${a.query}”" }
+        if clean_path(a.query).is_some() { "Press Enter to go there" } else if a.query.trim().is_empty() { plural(shown, "item", "items") } else { "${plural(shown, "match", "matches")} for “${a.query}”" }
     }
     v.text(ui.small, left, area.inset(ui.px(14), 0), s.dim, 0)
     if a.selected > 0 {

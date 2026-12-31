@@ -22,16 +22,24 @@ fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
     let _ = Win.stretch_blt(dc, 0, 0, all.right, all.bottom, v.dc, 0, 0, 1, 1, 0x00CC_0020)
     v.discard()
     let message = std.hot.try_with_box<App, str>(state_of(h), { a =>
+        if a.searching() && a.listing.order.len() == 0 { return "Searching…" }
         if a.loading || a.listing.order.len() > 0 { return "" }
+        if a.listing.error == 0 && !a.filter().is_empty() && !a.ui.found { return "Nothing here matches “${a.query}”. Press Enter to look inside the folders too." }
+        if search_of(a.listing.path) is .Some(s) {
+            if a.listing.error == 0 && a.listing.entries.len() > 0 && a.filter().is_empty() { return "Only hidden files match. Ctrl+H shows them." }
+            if a.listing.error == 0 && !a.filter().is_empty() { return "None of these match “${a.query}”. Press Enter to search for it." }
+            if a.listing.error == 0 && a.stopped { return "Stopped before anything was found. F5 searches again." }
+            if a.listing.error == 0 { return "Nothing called “${a.query}” ${s.where_text()}.${if s.everywhere { "" } else { " The magnifying glass beside the search box can search the whole PC." }}" }
+        }
         if !a.query.is_empty() { return "Nothing here matches “${a.query}”" }
         if a.listing.error != 0 { "Can't show this folder" } else { "This folder is empty" }
     }) ?? ""
     if message.is_empty() { return }
-    let spot = all.middle(all.width(), ui.px(110))
+    let spot = all.middle(all.width(), ui.px(140))
     let w = Canvas.open(dc, spot, ui.theme)
     w.clear(spot, s.card)
-    w.glyph(ui.huge_glyphs, 0xE8B7, Rect { bottom: spot.top + ui.px(60), ..spot }, s.faint)
-    w.text(ui.font, message, Rect { top: spot.bottom - ui.px(36), ..spot }, s.dim, DT_CENTER)
+    w.glyph(ui.huge_glyphs, if ui.found { 0xE721 } else { 0xE8B7 }, Rect { bottom: spot.top + ui.px(60), ..spot }, s.faint)
+    w.lines(ui.font, message, Rect { top: spot.top + ui.px(76), ..spot }.inset(ui.px(24), 0), s.dim, DT_CENTER)
     w.close()
 }
 
@@ -83,7 +91,8 @@ fn draw_row(h: u64, d: NmCustomDraw) needs { Win, Gfx, std.Unsafe } {
             label = k.label.clone()
             icon = k.icon
         }
-        if a.icons.lookup(title) is .Some(own) { icon = own }
+        if a.icons.lookup(a.listing.key(e)) is .Some(own) { icon = own }
+        if a.listing.found { label = a.listing.place(e) }
         let hidden = (entry.attrs & ATTR_HIDDEN) != 0
         let left = whole.left + ui.px(12)
         v.icon(ui, icon, Rect { left, right: left + ui.px(20), ..area })
@@ -126,7 +135,7 @@ fn draw_title(h: u64, d: NmCustomDraw, r: Rect, column: u64) needs { Win, Gfx, s
     v.clear(r, s.card)
     v.fill(Rect { top: r.bottom - 1, ..r }, s.line)
     if column < 4 {
-        let labels: Vec<str> = ["Name", "Date modified", "Type", "Size"]
+        let labels: Vec<str> = ["Name", "Date modified", if ui.found { "Folder" } else { "Type" }, "Size"]
         let sorted = key.to_column() == column
         let ink = if sorted { s.text } else { s.dim }
         let inner = r.inset(ui.px(8), 0)

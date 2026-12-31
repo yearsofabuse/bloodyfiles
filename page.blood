@@ -6,7 +6,7 @@ namespace bloodyfiles
 /// The path of a tab that shows Settings. No folder's path looks like it.
 pub const PAGE: str = "|settings"
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 pub struct Page {
     /// Which page is open, as a place in `page_list`.
@@ -33,7 +33,10 @@ struct Item { rect: Rect, spec: Spec }
 fn on_page(h: u64) -> bool needs { Win } { std.hot.try_with_box<App, bool>(state_of(h), { a => a.ui.page }) ?? false }
 
 /// What a tab is called.
-pub fn tab_title(path: str) -> str { if path == PAGE { "Settings" } else { leaf_name(path) } }
+pub fn tab_title(path: str) -> str {
+    if search_of(path) is .Some(s) { return s.words }
+    if path == PAGE { "Settings" } else { leaf_name(path) }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Where things are

@@ -6,15 +6,15 @@
 
 **A small, native file explorer for Windows 11, written in [Blood](https://github.com/anomalyco/blood).**
 
-Tabs, glass, a preview pane and 75 settings, in one 829 KB program that uses about 3.5 MB of memory.
+Tabs, fast search, glass, a preview pane and 76 settings, in one 882 KB program that uses about 3.5 MB of memory.
 
-[![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 0.4.0](https://img.shields.io/badge/version-0.4.0-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
-[![829 KB](https://img.shields.io/badge/size-829_KB-2ea043?style=flat-square)](#small-on-purpose)
+[![882 KB](https://img.shields.io/badge/size-882_KB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
 [![MIT license](https://img.shields.io/badge/license-MIT-6e7781?style=flat-square)](LICENSE)
 
-[Install](#install) · [Features](#features) · [Settings](#settings) · [Shortcuts](#shortcuts) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
+[Install](#install) · [Features](#features) · [Search](#search) · [Settings](#settings) · [Shortcuts](#shortcuts) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
 
 <img src="docs/images/hero.png" alt="bloodyfiles showing a folder grouped by date, with a picture in the preview pane">
 
@@ -22,15 +22,16 @@ Tabs, glass, a preview pane and 75 settings, in one 829 KB program that uses abo
 
 ## Small on purpose
 
-| | bloodyfiles 0.3.0 |
+| | bloodyfiles 0.4.0 |
 |:--|--:|
 | Memory in a normal folder | **3.5 MB** |
 | Memory in a folder of 100,000 files | **12.3 MB** |
+| Memory while searching the whole PC | **4.6 MB** |
 | Time to open those 100,000 files | **0.2 to 0.35 s** |
 | CPU while idle | **0 ms** |
-| Program size | **829 KB** |
+| Program size | **882 KB** |
 
-Measured on one Windows 11 PC. Memory is the private working set. The highest reading was 18 MB, after selecting and refreshing all 100,000 files.
+Measured on one Windows 11 PC. Memory is the private working set. The highest reading was about 30 MB, after refreshing those 100,000 files 18 times with every one of them selected.
 
 ## Install
 
@@ -55,7 +56,7 @@ Get-FileHash bloodyfiles.exe
 - **Drag and drop.** Works between tabs, folders and other programs. Hold files over a tab and it opens, so you can drop them inside.
 - **Preview pane.** Pictures, thumbnails and the start of text files, with optional line numbers.
 - **Groups by date.** Today, Yesterday, This week and so on, each of which folds away.
-- **Quick filter.** Press <kbd>Ctrl</kbd> + <kbd>F</kbd> and type to narrow down the folder you're in.
+- **Search by keywords, or go to a path.** One box does both, for this folder or the whole PC. [More below](#search).
 - **A sidebar that's yours.** Pin folders, see how full each drive is, and hide what you don't use.
 - **Stays up to date.** Changes from other programs show up as they happen.
 - **Looks at home on Windows 11.** Glass, Mica or solid, in light, dark or black, with any accent color.
@@ -72,9 +73,28 @@ Get-FileHash bloodyfiles.exe
 </tr>
 </table>
 
+## Search
+
+Press <kbd>Ctrl</kbd> + <kbd>F</kbd> and type part of a name, like `bloodyfiles.exe`. The folder you're in narrows down as you type. Press <kbd>Enter</kbd> to look inside all of its folders too.
+
+<img src="docs/images/search.png" alt="Search results for the word lake, with the folder each file is in">
+
+| Type | To get |
+|:--|:--|
+| `bloodyfiles.exe` | Names with that in them |
+| `tax 2026` | Names with both words, in any order |
+| `"tax 2026"` | Names with exactly that |
+| `*.pdf` | Names that end in .pdf. `?` stands for one character |
+| `C:\Users` or `Downloads\new` | That folder, right away |
+
+- **Where it looks:** the magnifying glass in the box switches between this folder and the whole PC, and remembers which.
+- **The path bar works the same way.** Press <kbd>Ctrl</kbd> + <kbd>L</kbd> and type a path or keywords.
+- **Results are files like any others.** Open, rename, copy, drag or delete them, or right-click one and pick **Show in its folder**.
+- **It keeps the first 50,000 or so matches,** and <kbd>Esc</kbd> stops a search that takes too long.
+
 ## Settings
 
-Press <kbd>Ctrl</kbd> + <kbd>,</kbd>. There are 75 settings on 12 pages, a search box that finds any of them, and an arrow beside each one you've changed that puts it back. Changes apply right away in every open window.
+Press <kbd>Ctrl</kbd> + <kbd>,</kbd>. There are 76 settings on 12 pages, a search box that finds any of them, and an arrow beside each one you've changed that puts it back. Changes apply right away in every open window.
 
 <img src="docs/images/settings.png" alt="The Appearance page in Settings: theme, background, accent color, corners, font and size">
 
@@ -87,7 +107,7 @@ Press <kbd>Ctrl</kbd> + <kbd>,</kbd>. There are 75 settings on 12 pages, a searc
 | **Files and folders** | Hidden files, extensions, sorting, grouping, columns, dates and sizes |
 | **Tabs** | Where new tabs open, close buttons, tab width |
 | **Preview** | Width, pictures, text, line numbers, details |
-| **Mouse and keys** | One click or two, Backspace, typing in the list, right-click menu |
+| **Mouse and keys** | One click or two, Backspace, where to search, typing in the list, right-click menu |
 | **File actions** | Moving or copying when you drag, deleting, warnings, which terminal opens |
 
 Shortcuts, Advanced and About make up the other three.
@@ -102,8 +122,9 @@ Shortcuts, Advanced and About make up the other three.
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | Reopen the last tab you closed |
 | <kbd>Ctrl</kbd> + <kbd>Tab</kbd> | Next tab |
 | <kbd>Alt</kbd> + <kbd>←</kbd> / <kbd>→</kbd> / <kbd>↑</kbd> | Back, forward, up |
-| <kbd>Ctrl</kbd> + <kbd>L</kbd> | Type a path |
-| <kbd>Ctrl</kbd> + <kbd>F</kbd> | Filter this folder |
+| <kbd>Ctrl</kbd> + <kbd>L</kbd> | Type a path or keywords |
+| <kbd>Ctrl</kbd> + <kbd>F</kbd>, then <kbd>Enter</kbd> | Narrow down this folder, then search the ones inside it |
+| <kbd>Esc</kbd> | Stop a search |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>N</kbd> | New folder |
 | <kbd>F2</kbd> | Rename |
 | <kbd>Ctrl</kbd> + <kbd>H</kbd> | Show or hide hidden files |
@@ -142,6 +163,7 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 | `draw.blood` | Shapes, text and icons with real transparency |
 | `page.blood`, `settings.blood` | The Settings tab, and the table that drives it |
 | `model.blood` | Listing, sorting, filtering, paths and formatting |
+| `search.blood` | Keywords, and searching folders in the background |
 | `drag.blood` | Drag and drop |
 | `shellops.blood` | File jobs in the helper process |
 | `work.blood` | Background threads |
@@ -153,7 +175,8 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 ## Good to know
 
 - There's one view, a list with columns. Icon and tile views don't exist yet.
-- The filter looks in the folder you're in, not in the folders below it.
+- Search looks at names, not at what's inside files. It reads the disk each time instead of keeping an index, so the whole PC can take half a minute or more.
+- Whole-PC searches skip network drives and discs, and Windows' own protected folders unless you show those.
 - It doesn't replace File Explorer as the default. Both work side by side.
 - Windows 10 and setups with several monitors haven't been tested.
 

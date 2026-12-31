@@ -203,7 +203,10 @@ fn transfer(job: Job) -> bool needs { Shell, Com, std.Unsafe } {
     if Shell.co_create_instance(CLSID_FILE_OPERATION, 0, 23, IID_FILE_OPERATION, mut op) < 0 { return false }
     defer release(op)
     let deleting = job.verb == "recycle" || job.verb == "delete"
-    let same_folder = !deleting && (parent_path(job.paths[0]) ?? "") == job.arg
+    // Search results can come from many folders, one of which may be the destination.
+    let same_folder = false
+    for p in job.paths { if !deleting && std.text.eq_ignore_ascii_case(parent_path(p) ?? "", job.arg) { same_folder = true } }
+    let moving = job.verb == "move" || job.verb == "paste-move"
     // FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING,
     // FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, FOFX_ADDUNDORECORD.
     let flags: u32 = match job.verb {
@@ -218,6 +221,8 @@ fn transfer(job: Job) -> bool needs { Shell, Com, std.Unsafe } {
     defer release(dest)
     let queued: u64 = 0
     for p in job.paths {
+        // It's already there.
+        if moving && std.text.eq_ignore_ascii_case(parent_path(p) ?? "", job.arg) { continue }
         let item = shell_item(p)
         if item == 0 { continue }
         let hr = match job.verb {

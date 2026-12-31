@@ -330,3 +330,83 @@ test "text previews are readable, and binary files have none" {
     assert preview_text([0xFF, 0xFE, 65, 0, 66, 0]) == "AB" && preview_text([0xEF, 0xBB, 0xBF, 67]) == "C"
     assert preview_text([65, 0, 1]) == "" && preview_text([]) == ""
 }
+
+priv fn hits(name: str, typed: str) -> bool {
+    let low = lower(std.utf16.utf8_to_utf16(name))
+    fits(low, 0, low.len(), keywords(lower(std.utf16.utf8_to_utf16(typed))))
+}
+
+test "keywords match in any order, quotes keep spaces, and * and ? fit whole names" {
+    assert hits("bloodyfiles.exe", "bloodyfiles.exe") && hits("Old BloodyFiles.EXE.bak", "bloodyfiles.exe") && !hits("bloodyfiles.pdb", "bloodyfiles.exe")
+    assert hits("Tax report 2026.pdf", "2026 tax") && hits("tax-2026.pdf", "  2026   tax ") && !hits("tax-2025.pdf", "2026 tax")
+    assert hits("my file.txt", "\"my file\"") && !hits("file of my own.txt", "\"my file\"") && hits("file of my own.txt", "my file")
+    assert hits("setup.exe", "*.exe") && !hits("setup.exe.txt", "*.exe") && hits("setup.exe", "s*p.?xe") && !hits("setup.exe", "?.exe")
+    assert hits("aXbXbc", "a*bc") && hits("abc", "*") && hits("abc", "a**c") && !hits("abc", "*d") && hits("photo 1.png", "*.png photo")
+    // Nothing typed, or only spaces and quotes, matches everything.
+    assert hits("a", "") && hits("a", " \"\" ") && !hits("", "a") && hits("日本.txt", "日本")
+}
+
+test "a search is kept as a path, and says where it looked" {
+    let s = Search { folder: "C:\\Users\\me", everywhere: false, words: "a|b *.txt" }
+    let .Some(t) = search_of(s.path()) else { fail NotFound {} }
+    assert t.folder == s.folder && !t.everywhere && t.words == s.words && t.where_text() == "in me"
+    let pc = Search { folder: "\\\\nas\\tv", everywhere: true, words: "x" }.path()
+    let .Some(u) = search_of(pc) else { fail NotFound {} }
+    assert u.everywhere && u.folder == "\\\\nas\\tv" && u.where_text() == "on this PC"
+    assert search_of("C:\\find").is_none() && search_of("|find|in").is_none() && search_of(PAGE).is_none()
+    // It isn't a folder, though it knows the one it came from.
+    assert near_folder(s.path()) == "C:\\Users\\me" && shown_folder(s.path()).is_empty() && shown_folder(PAGE).is_empty() && shown_folder("C:\\a") == "C:\\a"
+    assert near_folder(PAGE).is_empty() && path_above(s.path()) == .Some("C:\\Users\\me") && path_above("C:\\a") == .Some("C:\\") && path_above(PAGE).is_none()
+    let parts = crumbs_of(s.path())
+    assert parts.len() == 4 && parts[0].path.is_empty() && parts[3].path == "C:\\Users\\me" && crumbs_of(pc).len() == 2 && crumbs_of("C:\\a").len() == 2
+    assert tab_title(s.path()) == "a|b *.txt"
+    // Open tabs are saved, and searches with them.
+    let kept = Settings.new()
+    kept.tabs.push(s.path())
+    assert Settings.decode(kept.encode()).tabs[0] == s.path()
+}
+
+test "what's typed is a path or keywords" {
+    let here = "C:\\Users\\me"
+    assert typed_path("bloodyfiles.exe", here).is_none() && typed_path("tax 2026", here).is_none() && typed_path("*.exe", here).is_none()
+    assert typed_path(" \"D:/Games/\" ", here) == .Some("D:\\Games") && typed_path("d:", here) == .Some("d:\\") && typed_path("\\\\nas\\tv", here) == .Some("\\\\nas\\tv")
+    assert typed_path("Downloads\\new", here) == .Some("C:\\Users\\me\\Downloads\\new") && typed_path("Downloads/", here) == .Some("C:\\Users\\me\\Downloads")
+    assert typed_path("a\\b", "").is_none()
+}
+
+test "search results know their folders, and stay right when more arrive" {
+    let l = Listing.of_search("|find|in|C:\\top|a", "C:\\top")
+    l.folders.push("C:\\top")
+    l.push(std.utf16.utf8_to_utf16("b.exe"), 0, 5, 1)
+    l.folders.push("C:\\top\\x\\deep")
+    l.push(std.utf16.utf8_to_utf16("a.exe"), 0, 5, 1)
+    let more = Listing.of_search(l.path, l.root)
+    more.folders.push("C:\\top\\Alpha")
+    more.push(std.utf16.utf8_to_utf16("a.exe"), 0, 5, 1)
+    l.add(more)
+    assert l.full(0) == "C:\\top\\b.exe" && l.full(1) == "C:\\top\\x\\deep\\a.exe" && l.full(2) == "C:\\top\\Alpha\\a.exe" && l.key(2) == l.full(2)
+    assert l.place(0) == "top" && l.place(1) == "x\\deep" && l.place(2) == "Alpha"
+    l.arrange(lower(l.names), Rules { key: .Name }, [], [])
+    assert l.order[2] == 0 && shown(l) == "a.exe|a.exe|b.exe"
+    // The third column is the folder, so sorting by it does too.
+    l.arrange(lower(l.names), Rules { key: .Type }, [], [])
+    assert l.order == [0, 2, 1]
+    l.rename(1, "zed.txt")
+    assert l.full(1) == "C:\\top\\x\\deep\\zed.txt" && l.name(2) == "a.exe"
+    let pc = Listing.of_search("|find|pc|C:\\|a", "")
+    pc.folders.push("D:\\")
+    pc.push(std.utf16.utf8_to_utf16("a"), 0, 5, 1)
+    assert pc.full(0) == "D:\\a" && pc.place(0) == "D:\\"
+    let drive = Listing.of_search("|find|in|D:\\|a", "D:\\")
+    drive.folders.push("D:\\games\\x")
+    drive.push(std.utf16.utf8_to_utf16("a"), 0, 5, 1)
+    assert drive.place(0) == "games\\x"
+    assert listing([("n", 0, 1, 1)]).key(0) == "n"
+}
+
+test "folders are only searched once, and mixed ones are noticed" {
+    let done: Vec<str> = ["C:\\Users\\Me", "D:\\"]
+    assert is_inside("c:\\users\\me", done) && is_inside("C:\\Users\\Me\\x", done) && is_inside("D:\\a", done)
+    assert !is_inside("C:\\Users\\Mel", done) && !is_inside("C:\\", done) && !is_inside("C:\\", [])
+    assert same_parent(["C:\\a\\1", "C:\\a\\2"]) && !same_parent(["C:\\a\\1", "C:\\b\\1"]) && same_parent([])
+}

@@ -64,8 +64,15 @@ const CMD_SORT: i32 = 19
 const CMD_PREVIEW: i32 = 20
 const CMD_MENU: i32 = 21
 const CMD_GROUPS: i32 = 22
+/// Goes to the folder a search result is in.
+const CMD_LOCATION: i32 = 23
 const CMD_ASCENDING: i32 = 24
 const CMD_DESCENDING: i32 = 25
+/// Where to search.
+const CMD_SCOPE: i32 = 26
+const CMD_SEARCH_HERE: i32 = 27
+const CMD_SEARCH_PC: i32 = 28
+const CMD_TYPE_PATH: i32 = 29
 /// Then Date, Type and Size.
 const CMD_SORT_NAME: i32 = 30
 /// The date, type and size columns.
@@ -114,11 +121,17 @@ fn start_read(h: u64, mut a: App) needs { Win, Threads } {
         a.watch = 0
         return
     }
+    if a.ui.found {
+        if a.watch != 0 { let _ = Win.find_close_change(a.watch) }
+        a.watch = 0
+        a.start_search(h)
+        return
+    }
     let tab: view Tab = a.tabs[a.current]
     // Network drives and USB sticks aren't watched. The reader rules out USB disks as well.
     let local = tab.path.len() >= 3 && tab.path.byte(1) == ':' && Win.get_drive_type(wide(sub(tab.path, 0, 3))) == 3
     let job = std.hot.box_new_shared<ListJob>(ListJob {
-        hwnd: h, id: a.read_id, path: tab.path.clone(), rules: a.rules(), query: a.query.clone(), bounds: a.bounds()
+        hwnd: h, id: a.read_id, path: tab.path.clone(), rules: a.rules(), query: a.filter(), bounds: a.bounds()
         watch: local && a.ui.prefs.on(P_WATCH) && (a.watch == 0 || a.listing.path != tab.path)
     })
     start_thread(Threads.list_thread(), job)
@@ -171,24 +184,29 @@ fn go(h: u64, path: str, select: str, how: Go) needs { Win, Threads } {
 fn show_tab(h: u64, move a: App, select: str) needs { Win, Threads } {
     let path = a.tabs[a.current].path.clone()
     a.ui.page = path == PAGE
+    let was_found = a.ui.found
+    a.ui.found = is_search(path)
     a.page.sliding = false
     a.grab = -1
     let ui = a.ui
     let (key, desc) = a.sort_for(path)
     a.tabs[a.current].key = key
     a.tabs[a.current].desc = desc
-    a.query = ""
+    let words = ""
+    if search_of(path) is .Some(s) { words = s.words }
+    a.query = words.clone()
     a.address_open = false
     a.select_next.clear()
     if !select.is_empty() { a.select_next.push(select.clone()) }
     a.rename_next = false
     let about = a.page.at == PAGE_ABOUT
-    let title = "${if ui.page || !ui.prefs.on(P_TITLE_PATH) { tab_title(path) } else { path.clone() }} - bloodyfiles"
+    let title = "${if ui.page || ui.found || !ui.prefs.on(P_TITLE_PATH) { tab_title(path) } else { path.clone() }} - bloodyfiles"
     start_read(h, mut a)
     put(h, move a)
     let _ = Win.show_window(ui.address, 0)
-    let _ = Win.set_window_text(ui.search, wide(""))
+    let _ = Win.set_window_text(ui.search, wide(words))
     let _ = Win.set_window_text(h, wide(title))
+    if ui.found != was_found { swap_column(ui) }
     if ui.page {
         let _ = Win.send_message(ui.list, LVM_SETITEMCOUNT, 0, 0)
         let _ = Win.show_window(ui.list, 0)
@@ -203,6 +221,14 @@ fn show_tab(h: u64, move a: App, select: str) needs { Win, Threads } {
         show_sort(ui, key, desc)
     }
     redraw(h)
+}
+
+/// Search results say which folder a file is in where the list usually says its type.
+fn swap_column(ui: Ui) needs { Win } {
+    let _ = Win.send_message(ui.list, LVM_SETCOLUMNWIDTH, 2, ui.px(if ui.found { FOLDER_WIDTH } else { KIND_WIDTH }).to_i64())
+    // LVM_SETCOLUMNW. Screen readers read this title, though ours is drawn in rows.blood.
+    let col = LvColumnW { mask: 0x4, fmt: 0, cx: 0, text: ui.titles[if ui.found { 1 } else { 0 }] }
+    let _ = Win.send_column(ui.list, 0x1060, 2, col)
 }
 
 /// Gives the keyboard to the files, or to the Settings page.
@@ -229,7 +255,7 @@ fn go_back(h: u64, how: Go) needs { Win, Threads } {
 
 fn go_up(h: u64) needs { Win, Threads } {
     let here = current_path(h)
-    if parent_path(here) is .Some(up) { go(h, up, leaf_name(here), .New) }
+    if path_above(here) is .Some(up) { go(h, up, if is_search(here) { "" } else { leaf_name(here) }, .New) }
 }
 
 fn refresh(h: u64) needs { Win, Threads } {
@@ -287,12 +313,13 @@ fn on_listed(h: u64, answer: u64) needs { Win, Gfx, std.Unsafe } {
     a.read_ms = done.ms
     a.loading = false
     let rules = a.rules()
-    let stale = rules != done.rules || a.query != done.query || a.ui.prefs.on(P_GROUPS) != done.grouped
+    let filter = a.filter()
+    let stale = rules != done.rules || filter != done.query || a.ui.prefs.on(P_GROUPS) != done.grouped
     let was = a.listing.entries.len()
     a.listing = std.mem.replace(mut done.listing, Listing.empty())
     if stale {
         let fold = fold_units(a.listing.names)
-        a.listing.arrange(fold, rules, fold_text(a.query), a.bounds())
+        a.listing.arrange(fold, rules, fold_text(filter), a.bounds())
     }
     a.fold_groups()
     let picked = a.listing.rows_of(names)
@@ -329,29 +356,43 @@ fn show_rows(ui: Ui, count: u64, keep_scroll: bool) needs { Win, std.Unsafe } {
     redraw(ui.list)
 }
 
+/// The files on these rows, as indexes into the listing's entries.
+fn App.entries_on(a: App, rows: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in rows { if a.listing.entry_at(r) is .Some(e) { out.push(e) } }
+    out
+}
+
+/// And the rows those files are on now, top to bottom.
+fn App.rows_showing(a: App, entries: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if entries.len() == 0 { return out }
+    let wanted: Set<u64> = Set.new()
+    for e in entries { let _ = wanted.insert(e) }
+    for i in 0..a.listing.order.len() {
+        if wanted.contains(a.listing.order[i].to_u64()) {
+            if a.listing.row_showing(i) is .Some(r) { out.push(r) }
+        }
+    }
+    out
+}
+
+fn App.row_showing_entry(a: App, entry: u64) -> Option<u64> {
+    for i in 0..a.listing.order.len() { if a.listing.order[i].to_u64() == entry { return a.listing.row_showing(i) } }
+    .None
+}
+
 /// After a sort, filter or hidden-files change: rebuilds the rows and keeps the selection.
 fn rearrange(h: u64) needs { Win, std.Unsafe } {
     let ui = ui_of(h)
     let rows = selected_rows(h)
     let .Some(a) = take(h) else { return }
-    let entries: Vec<u64> = []
-    for r in rows {
-        if a.listing.entry_at(r) is .Some(e) { entries.push(e) }
-    }
+    let entries = a.entries_on(rows)
     let rules = a.rules()
     let fold = fold_units(a.listing.names)
-    a.listing.arrange(fold, rules, fold_text(a.query), a.bounds())
+    a.listing.arrange(fold, rules, fold_text(a.filter()), a.bounds())
     a.fold_groups()
-    let picked: Vec<u64> = []
-    if entries.len() > 0 {
-        let wanted: Set<u64> = Set.new()
-        for e in entries { let _ = wanted.insert(e) }
-        for i in 0..a.listing.order.len() {
-            if wanted.contains(a.listing.order[i].to_u64()) {
-                if a.listing.row_showing(i) is .Some(r) { picked.push(r) }
-            }
-        }
-    }
+    let picked = a.rows_showing(entries)
     let count = a.listing.rows()
     put(h, move a)
     show_rows(ui, count, false)
@@ -434,7 +475,7 @@ fn selected_paths(h: u64) -> (Vec<str>, bool) needs { Win } {
     for r in rows {
         let .Some(e) = a.listing.entry_at(r) else { continue }
         if out.len() == 0 { folder = a.listing.entries[e].is_dir() }
-        out.push(join_path(a.listing.path, a.listing.name(e)))
+        out.push(a.listing.full(e))
     }
     put(h, move a);
     (move out, folder)
@@ -450,7 +491,7 @@ fn update_status(h: u64) needs { Win } {
     }
     a.selected = rows.len()
     a.selected_bytes = bytes
-    a.can_paste = can_paste
+    a.can_paste = can_paste && !a.ui.found
     let only = if rows.len() == 1 { a.listing.entry_at(rows[0]) } else { Option<u64>.None }
     a.start_preview(only)
     let wait = a.ui.prefs.on(P_PREVIEW) && only.is_some() && a.preview.bitmap == 0 && a.preview.text.is_empty()
@@ -482,8 +523,8 @@ fn a_tab(path: str) -> Tab { Tab { path: path.clone(), back: [], forward: [], ke
 
 /// The + button and Ctrl+T.
 fn new_tab(h: u64) needs { Win, Threads, std.Unsafe } {
-    let here = current_path(h)
-    open_tab(h, if here == PAGE || pref(h, P_NEW_TAB) == 1 { home_folder() } else { here }, "", true)
+    let here = near_folder(current_path(h))
+    open_tab(h, if here.is_empty() || pref(h, P_NEW_TAB) == 1 { home_folder() } else { here }, "", true)
 }
 
 /// Opens a folder in a new tab, in front or behind as Settings says.
@@ -646,7 +687,8 @@ fn set_clipboard(format: u32, units: Vec<u16>) needs { Win, std.Unsafe } {
 }
 
 fn paste_files(h: u64) needs { Win, std.Unsafe, std.sys.Fs } {
-    if Win.is_clipboard_format(15) == 0 || Win.open_clipboard(h) == 0 { return }
+    let dest = shown_folder(current_path(h))
+    if dest.is_empty() || Win.is_clipboard_format(15) == 0 || Win.open_clipboard(h) == 0 { return }
     let paths = files_in(Win.get_clipboard_data(15))
     let moving = false
     let effect = Win.get_clipboard_data(Win.register_clipboard_format(wide("Preferred DropEffect")))
@@ -656,15 +698,14 @@ fn paste_files(h: u64) needs { Win, std.Unsafe, std.sys.Fs } {
     }
     let _ = Win.close_clipboard()
     if paths.len() == 0 { return }
-    let dest = current_path(h)
     // Cutting and pasting in the same folder changes nothing.
-    if moving && (parent_path(paths[0]) ?? "") == dest { return }
+    if moving && same_parent(paths) && (parent_path(paths[0]) ?? "") == dest { return }
     start_job(h, Job { verb: if moving { "paste-move" } else { "copy" }, arg: move dest, paths: move paths })
 }
 
 fn new_folder(h: u64) needs { Win, Threads } {
-    if on_page(h) { return }
-    let dir = current_path(h)
+    let dir = shown_folder(current_path(h))
+    if dir.is_empty() { return }
     let name = "New folder"
     let n: u64 = 1
     while path_attributes(join_path(dir, name)).is_some() && n < 1000 {
@@ -683,7 +724,8 @@ fn new_folder(h: u64) needs { Win, Threads } {
 }
 
 fn new_file(h: u64) needs { Win, Threads } {
-    let dir = current_path(h)
+    let dir = shown_folder(current_path(h))
+    if dir.is_empty() { return }
     let name = "New text file.txt"
     let n: u64 = 1
     while path_attributes(join_path(dir, name)).is_some() && n < 1000 {
@@ -760,20 +802,27 @@ fn finish_rename(h: u64, text: std.ffi.MutPtr<u16>) needs { Win, Threads, std.Un
         return
     }
     let .Some(b) = take(h) else { return }
+    if b.ui.found {
+        // Searching again could take a while, and might not find it under its new name.
+        for i in 0..b.listing.entries.len() { if b.listing.full(i) == from { b.listing.rename(i, name) } }
+        put(h, move b)
+        rearrange(h)
+        return
+    }
     b.select_next = [move name]
     start_read(h, mut b)
     put(h, move b)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Address bar and filter
+// Address bar and search box
 // ---------------------------------------------------------------------------------------------
 
 fn open_address(h: u64) needs { Win } {
     let .Some(a) = take(h) else { return }
     a.address_open = true
     let ui = a.ui
-    let path = if ui.page { "" } else { a.tabs[a.current].path.clone() }
+    let path = near_folder(a.tabs[a.current].path)
     put(h, move a)
     let _ = Win.set_window_text(ui.address, wide(path))
     place_children(h)
@@ -802,7 +851,7 @@ fn open_search(h: u64) needs { Win } {
     let _ = Win.send_message(ui.search, 0xB1, 0, -1)
 }
 
-/// Notes whether the filter's text box is in use. When it isn't, the text is drawn instead.
+/// Notes whether the search box is in use. When it isn't, the text is drawn instead.
 fn show_search(h: u64, open: bool) needs { Win } {
     let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
         a.search_open = open
@@ -811,13 +860,19 @@ fn show_search(h: u64, open: bool) needs { Win } {
     redraw(h)
 }
 
-fn go_to_typed(h: u64) needs { Win, Threads, std.sys.Fs } {
-    let ui = ui_of(h)
-    let typed = window_text(ui.address)
+/// Enter in the address bar or the search box. Both take a path to go to, or keywords to look for.
+fn go_to_typed(h: u64, box: u64) needs { Win, Threads, std.Unsafe, std.sys.Fs } {
+    let typed = window_text(box)
+    if typed.trim().is_empty() {
+        focus_files(h)
+        return
+    }
     let buf: Vec<u16> = Vec.filled(32768, 0)
     let _ = Win.expand_environment(wide(typed), mut buf, 32768)
-    let .Some(path) = clean_path(from_wide(buf)) else {
-        warn(h, "Type a full path, like C:\\Users.")
+    let .Some(path) = typed_path(from_wide(buf), near_folder(current_path(h))) else {
+        focus_files(h)
+        close_address(h)
+        find_words(h, typed)
         return
     }
     match path_attributes(path) {
@@ -826,7 +881,7 @@ fn go_to_typed(h: u64) needs { Win, Threads, std.sys.Fs } {
             close_address(h)
             if (at & ATTR_DIR) != 0 { go(h, path, "", .New) } else { start_job(h, Job { verb: "open", arg: "", paths: [move path] }) }
         }
-        .None => warn(h, "Windows can't find $path.")
+        .None => warn(h, "Windows can't find $path. To search for a file, type only its name or part of it.")
     }
 }
 
@@ -884,7 +939,7 @@ fn sort_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
         (a.tabs[a.current].key, a.tabs[a.current].desc, a.ui.prefs.on(P_GROUPS))
     }) ?? (.Name, false, false)
     let items: Vec<(i32, str)> = [
-        (CMD_SORT_NAME, "&Name"), (CMD_SORT_NAME + 1, "&Date modified"), (CMD_SORT_NAME + 2, "&Type"), (CMD_SORT_NAME + 3, "&Size"), (0, "")
+        (CMD_SORT_NAME, "&Name"), (CMD_SORT_NAME + 1, "&Date modified"), (CMD_SORT_NAME + 2, if ui_of(h).found { "&Folder" } else { "&Type" }), (CMD_SORT_NAME + 3, "&Size"), (0, "")
         (CMD_ASCENDING, "&Ascending"), (CMD_DESCENDING, "D&escending"), (0, ""), (CMD_GROUPS, "&Group by date when sorted by date")
     ]
     let on: Vec<i32> = [CMD_SORT_NAME + key.to_column().to_i32(), if desc { CMD_DESCENDING } else { CMD_ASCENDING }]
@@ -903,11 +958,14 @@ fn columns_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs }
 fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
     let (paths, folder) = selected_paths(h)
     let items: Vec<(i32, str)> = []
-    let can_paste = Win.is_clipboard_format(15) != 0
+    let found = ui_of(h).found
+    let can_paste = Win.is_clipboard_format(15) != 0 && !found
     if paths.len() == 0 {
         let hidden = pref(h, P_HIDDEN) == 1
-        items.push((CMD_NEW_FOLDER, "&New folder\tCtrl+Shift+N"))
-        items.push((CMD_NEW_FILE, "New te&xt file"))
+        if !found {
+            items.push((CMD_NEW_FOLDER, "&New folder\tCtrl+Shift+N"))
+            items.push((CMD_NEW_FILE, "New te&xt file"))
+        }
         if can_paste { items.push((CMD_PASTE, "&Paste\tCtrl+V")) }
         items.push((CMD_REFRESH, "R&efresh\tF5"))
         items.push((CMD_HIDDEN, if hidden { "&Hide hidden files\tCtrl+H" } else { "Show &hidden files\tCtrl+H" }))
@@ -916,6 +974,7 @@ fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std
         items.push((CMD_COPY_PATH, "Copy folder p&ath"))
     } else {
         items.push((CMD_OPEN, "&Open\tEnter"))
+        if found && paths.len() == 1 { items.push((CMD_LOCATION, "Show in its fo&lder")) }
         if folder && paths.len() == 1 {
             items.push((CMD_OPEN_TAB, "Open in new &tab"))
             items.push((CMD_TERMINAL, "Open in Ter&minal"))
@@ -929,9 +988,12 @@ fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std
         if paths.len() == 1 { items.push((CMD_RENAME, "&Rename\tF2")) }
         items.push((CMD_DELETE, "&Delete\tDel"))
     }
-    items.push((0, ""))
-    items.push((CMD_PROPERTIES, "P&roperties\tAlt+Enter"))
-    items.push((CMD_MORE, "More options…"))
+    // Windows only shows these for files that are in the same folder.
+    if !found || (paths.len() > 0 && same_parent(paths)) {
+        items.push((0, ""))
+        items.push((CMD_PROPERTIES, "P&roperties\tAlt+Enter"))
+        items.push((CMD_MORE, "More options…"))
+    }
     run_command(h, show_menu(h, items, [], under))
 }
 
@@ -941,6 +1003,8 @@ fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.
         CMD_NEW_FILE => new_file(h)
         CMD_SORT => sort_menu(h)
         CMD_MENU => list_menu(h, .Tool(CMD_MENU))
+        CMD_SCOPE => scope_menu(h, .Tool(CMD_SCOPE))
+        CMD_LOCATION => open_location(h)
         CMD_GROUPS => flip(h, P_GROUPS)
         CMD_COLUMN | 51 | 52 => flip(h, P_COL_DATE + (id - CMD_COLUMN).to_u64())
         CMD_SORT_NAME | 31 | 32 | 33 => {
@@ -960,7 +1024,7 @@ fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.
         }
         CMD_TERMINAL => {
             let (paths, folder) = selected_paths(h)
-            let dir = if folder { paths[0].clone() } else { current_path(h) }
+            let dir = if folder { paths[0].clone() } else { near_folder(current_path(h)) }
             start_job(h, Job { verb: "terminal", arg: move dir, paths: [] })
         }
         CMD_CUT => copy_files(h, true)
@@ -968,7 +1032,7 @@ fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.
         CMD_PASTE => paste_files(h)
         CMD_COPY_PATH => {
             let (paths, _) = selected_paths(h)
-            copy_text(h, if paths.len() == 0 { current_path(h) } else { std.text.join(paths, "\r\n") })
+            copy_text(h, if paths.len() == 0 { near_folder(current_path(h)) } else { std.text.join(paths, "\r\n") })
         }
         CMD_RENAME => begin_rename(h)
         CMD_DELETE => delete_selected(h, false)
@@ -978,8 +1042,12 @@ fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.
         }
         CMD_PROPERTIES | CMD_MORE => {
             let (paths, _) = selected_paths(h)
+            if ui_of(h).found && (paths.len() == 0 || !same_parent(paths)) {
+                if paths.len() > 0 { warn(h, "Windows can only do this with files that are in the same folder. Select fewer, and try again.") }
+                return
+            }
             let verb = if id == CMD_MORE { "menu" } else { "properties" }
-            start_job(h, Job { verb: move verb, arg: "|${current_path(h)}", paths: move paths })
+            start_job(h, Job { verb: move verb, arg: "|${near_folder(current_path(h))}", paths: move paths })
         }
         CMD_NEW_FOLDER => new_folder(h)
         CMD_REFRESH => refresh(h)
@@ -1070,6 +1138,7 @@ fn on_display(h: u64, l: i64) needs { Win, std.Unsafe } {
             let units: Vec<u16> = match item.sub_item {
                 0 => a.listing.name_units(e)
                 1 => std.utf16.utf8_to_utf16(format_time(entry.mtime, a.ui.prefs.get(P_DATES) == 2))
+                2 if a.listing.found => std.utf16.utf8_to_utf16(a.listing.place(e))
                 2 => {
                     let key = kind_key(a.listing.name(e), entry.is_dir())
                     learn_kind(mut a, key)
@@ -1110,9 +1179,11 @@ fn on_rows_coming(h: u64, from: i32, to: i32) needs { Win, Threads } {
             }
             // Folders with a custom icon are marked read-only or system.
             let special = entry.is_dir() && (entry.attrs & 0x5) != 0
-            if (own || special) && !a.icons_asked.contains(name) {
-                let _ = a.icons_asked.insert(name.clone())
-                names.push(move name)
+            if !own && !special { continue }
+            let id = a.listing.key(e)
+            if !a.icons_asked.contains(id) {
+                let _ = a.icons_asked.insert(id.clone())
+                names.push(move id)
             }
         }
     }
@@ -1185,6 +1256,10 @@ fn on_notify(h: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Com, Threads, std.U
         // NM_CLICK on a heading opens or closes it.
         -2 => {
             let row = std.ffi.Ptr.from_raw<NmListView>(l.to_u64()).read().item
+            let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+                a.clicked = Win.get_tick_count()
+                true
+            })
             if row < 0 || toggle_group(h, row.to_u64()) { return 0 }
             if ui.prefs.get(P_ONE_CLICK) == 1 && !key_down(0x10) && !key_down(0x11) { open_selected(h) }
             0
@@ -1226,7 +1301,7 @@ fn on_notify(h: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Com, Threads, std.U
                 a.may_rename = false
                 if row < 0 || (!asked && a.ui.prefs.get(P_ONE_CLICK) == 1) { return false }
                 let .Some(e) = a.listing.entry_at(row.to_u64()) else { return false }
-                a.renaming = join_path(a.listing.path, a.listing.name(e))
+                a.renaming = a.listing.full(e)
                 true
             }) ?? false
             let _ = Win.post_message(h, WM_STEM, 0, 0)
@@ -1298,6 +1373,8 @@ fn sort_by(h: u64, key: SortKey, desc: bool) needs { Win, std.Unsafe, std.sys.Fs
         save_prefs(h)
         return
     }
+    // Only folders are remembered.
+    if is_search(path) { return }
     let s = load_settings()
     s.remember_sort(path, key, desc)
     save_settings(s)
@@ -1370,6 +1447,11 @@ fn move_tip(h: u64) needs { Win, std.Unsafe } {
     let _ = Win.send_tool(tips, 0x434, 0, tool)
 }
 
+fn tab_tip(path: str) -> str {
+    if search_of(path) is .Some(s) { return "“${s.words}” ${s.where_text()}" }
+    shown_folder(path)
+}
+
 /// What a button does, for those that don't say so themselves.
 fn App.tip_for(a: App, hit: Hit) -> str {
     match hit {
@@ -1377,12 +1459,13 @@ fn App.tip_for(a: App, hit: Hit) -> str {
         .Back => "Back (Alt+Left)"
         .Forward => "Forward (Alt+Right)"
         .Up => "Up (Alt+Up)"
-        .Refresh => "Refresh (F5)"
+        .Refresh => if a.searching() { "Stop (Esc)" } else { "Refresh (F5)" }
         .Home => "Home folder"
         .NewTab => "New tab (Ctrl+T)"
         .CloseTab(_) => "Close (Ctrl+W)"
-        .Tab(i) => if i < a.tabs.len() && a.tabs[i].path != PAGE { a.tabs[i].path.clone() } else { "" }
-        .ClearSearch => "Clear"
+        .Tab(i) => if i < a.tabs.len() { tab_tip(a.tabs[i].path) } else { "" }
+        .ClearSearch => if a.ui.found { "Close the search" } else { "Clear" }
+        .Scope => "Where to search"
         .Undo(_) => "Put it back"
         .Swatch(i) => if i < ACCENTS { accent_at(i).0 } else { "Follow Windows' accent color" }
         .Hue => "Any other color"
@@ -1427,14 +1510,18 @@ fn on_click(h: u64, hit: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sy
         .Back => go_back(h, .Back)
         .Forward => go_back(h, .Forward)
         .Up => go_up(h)
-        .Refresh => refresh(h)
+        .Refresh => if std.hot.try_with_box<App, bool>(state_of(h), { a => a.searching() }) ?? false { stop_search(h) } else { refresh(h) }
         .Crumb(i) => {
-            let parts = crumbs(current_path(h))
-            if i + 1 >= parts.len() { open_address(h) } else { go(h, parts[i].path, parts[i + 1].label, .New) }
+            let here = current_path(h)
+            let parts = crumbs_of(here)
+            if is_search(here) {
+                if i >= parts.len() || parts[i].path.is_empty() { open_address(h) } else { go(h, parts[i].path, "", .New) }
+            } else if i + 1 >= parts.len() { open_address(h) } else { go(h, parts[i].path, parts[i + 1].label, .New) }
         }
         .Address => open_address(h)
         .Search => open_search(h)
-        .ClearSearch => { let _ = Win.set_window_text(ui_of(h).search, wide("")) }
+        .Scope => scope_menu(h, .Scope)
+        .ClearSearch => clear_search(h)
         .Place(i) => {
             let path = std.hot.try_with_box<App, str>(state_of(h), { a => if i < a.places.len() { a.places[i].path.clone() } else { "" } }) ?? ""
             if path.is_empty() { return }
@@ -1444,10 +1531,15 @@ fn on_click(h: u64, hit: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sy
     }
 }
 
+/// Empties the search box. Among search results, that goes back to the folder.
+fn clear_search(h: u64) needs { Win, Threads } {
+    if ui_of(h).found { leave_search(h) } else { let _ = Win.set_window_text(ui_of(h).search, wide("")) }
+}
+
 /// Handles bloodyfiles' shortcuts before the focused control sees them. `true` when it did.
 pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
     let ui = ui_of(h)
-    // WM_CHAR: with that setting, typing in the list goes on in the filter.
+    // WM_CHAR: with that setting, typing in the list goes on in the search box.
     if m.message == 0x102 && m.hwnd == ui.list && m.wparam > 0x20 && m.wparam != 0x7F && ui.prefs.get(P_TYPING) == 1 {
         open_search(h)
         let _ = Win.send_message(ui.search, 0x102, m.wparam, m.lparam)
@@ -1504,7 +1596,7 @@ pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe
     }
     if in_address {
         match k {
-            0x0D => go_to_typed(h)
+            0x0D => go_to_typed(h, ui.address)
             0x1B => focus_files(h)
             _ => return false
         }
@@ -1513,9 +1605,10 @@ pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe
     if in_search {
         match k {
             0x1B => {
-                let _ = Win.set_window_text(ui.search, wide(""))
+                clear_search(h)
                 focus_files(h)
             }
+            0x0D if !ui.page => go_to_typed(h, ui.search)
             0x0D | 0x28 => {
                 focus_files(h)
                 if ui.page {
@@ -1546,7 +1639,7 @@ pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe
         0x2E => delete_selected(h, shift)
         0x71 => begin_rename(h)
         0x74 => refresh(h)
-        0x1B => set_state(ui.list, -1, 0, 2)
+        0x1B => if std.hot.try_with_box<App, bool>(state_of(h), { a => a.searching() }) ?? false { stop_search(h) } else { set_state(ui.list, -1, 0, 2) }
         _ => return false
     }
     true
@@ -1655,6 +1748,7 @@ fn place_children(h: u64) needs { Win } {
 
 const DATE_WIDTH: i32 = 158
 const KIND_WIDTH: i32 = 144
+const FOLDER_WIDTH: i32 = 260
 const SIZE_WIDTH: i32 = 92
 
 /// Exact bytes need more room than `1.4 MB`.
@@ -1681,6 +1775,15 @@ fn fit_columns(ui: Ui) needs { Win } {
     if !ui.prefs.on(P_COL_TYPE) { kind = 0 }
     if !ui.prefs.on(P_COL_SIZE) { size = 0 }
     let least = ui.px(170)
+    if ui.found {
+        // Where a file is matters more than its date and size, so the folder stays longest.
+        if column_width(ui, 2) == 0 || !ui.prefs.on(P_COL_TYPE) { kind = ui.px(FOLDER_WIDTH) }
+        least = ui.px(210)
+        if room - date - kind - size < least { kind = smaller(kind, larger(room - date - size - least, ui.px(150))) }
+        if room - date - kind - size < least { date = 0 }
+        if room - kind - size < least { size = 0 }
+        if room - kind < least { kind = room / 2 }
+    }
     if room - date - kind - size < least { kind = smaller(kind, ui.px(KIND_WIDTH)) }
     if room - date - kind - size < least { kind = 0 }
     if room - date - size < least { date = smaller(date, ui.px(DATE_WIDTH)) }
@@ -1837,7 +1940,7 @@ fn dress(h: u64) needs { Win, Gfx } {
     }
     let _ = Win.send_message(ui.header, 0x30, ui.tall, 0)
     let _ = Win.send_message(ui.list, LVM_SETIMAGELIST, 1, ui.spacer.to_i64())
-    let widths: [i32; 4] = [300, ui.px(DATE_WIDTH), ui.px(KIND_WIDTH), size_width(ui)]
+    let widths: [i32; 4] = [300, ui.px(DATE_WIDTH), ui.px(if ui.found { FOLDER_WIDTH } else { KIND_WIDTH }), size_width(ui)]
     for i in 1..4u64 { let _ = Win.send_message(ui.list, LVM_SETCOLUMNWIDTH, i, widths[i].to_i64()) }
     let _ = Win.set_window_theme(ui.tips, wide(if dark { "DarkMode_Explorer" } else { "Explorer" }), 0)
     // TTM_SETMAXTIPWIDTH, so a long path wraps.
@@ -1976,10 +2079,17 @@ fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Co
             if !on_page(h) || !wheel_page(h, delta, low(l)) { scroll_side(h, delta) }
         }
         0x007B => if w == ui_of(h).list {
-            if pref(h, P_FULL_MENU) == 1 { run_command(h, CMD_MORE) } else { list_menu(h, .None) }
+            let full = pref(h, P_FULL_MENU) == 1
+            if full && ui_of(h).found {
+                let (paths, _) = selected_paths(h)
+                full = paths.len() > 0 && same_parent(paths)
+            }
+            if full { run_command(h, CMD_MORE) } else { list_menu(h, .None) }
         }
         0x0113 => on_timer(h, w)
         WM_LISTED => on_listed(h, w)
+        WM_SEARCHING => return on_searching(h, w, l.to_u64())
+        WM_FOUND => on_found(h, w)
         WM_ICONS => on_icons(h, w)
         WM_STEM => select_stem(h)
         WM_JOB_DONE => refresh_unwatched(h)
@@ -1989,7 +2099,7 @@ fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Co
         WM_MIDDLE => {
             let path = std.hot.try_with_box<App, str>(state_of(h), { a =>
                 match a.listing.entry_at(w) {
-                    .Some(e) => if a.listing.entries[e].is_dir() { join_path(a.listing.path, a.listing.name(e)) } else { "" }
+                    .Some(e) => if a.listing.entries[e].is_dir() { a.listing.full(e) } else { "" }
                     .None => ""
                 }
             }) ?? ""
@@ -2002,7 +2112,8 @@ fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Co
         // WM_ACTIVATE: folders that can't be watched catch up when the window comes back.
         0x0006 => {
             if (w & 0xFFFF) != 0 {
-                refresh_unwatched(h)
+                // Searching again each time would be too much.
+                if !ui_of(h).found { refresh_unwatched(h) }
                 update_status(h)
                 let _ = Win.set_timer(h, TIMER_MINUTE, 60_000, 0)
             } else {
@@ -2083,7 +2194,12 @@ fn refresh_soon(h: u64) needs { Win } {
     if wait > 0 { let _ = Win.set_timer(h, TIMER_REFRESH, wait.to_u32(), 0) }
 }
 
-fn refresh_unwatched(h: u64) needs { Win, Threads } {
+/// After a file job. Search results aren't watched either, but only lose what's gone.
+fn refresh_unwatched(h: u64) needs { Win, Threads, std.Unsafe } {
+    if ui_of(h).found {
+        drop_missing(h)
+        return
+    }
     let blind = std.hot.try_with_box<App, bool>(state_of(h), { a => a.watch == 0 && !a.loading }) ?? false
     if blind { refresh(h) }
 }
@@ -2190,7 +2306,7 @@ pub fn list_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
     }
 }
 
-/// Colours for the address, filter and rename boxes.
+/// Colours for the address, search and rename boxes.
 fn edit_colors(ui: Ui, dc: u64) -> i64 needs { Win } {
     let s = skin_of(ui)
     let _ = Win.set_text_color(dc, colorref(s.text))
@@ -2211,7 +2327,7 @@ fn App.start_preview(mut a: App, only: Option<u64>) needs { Win } {
         let name = a.listing.name(e)
         let key = kind_key(name, entry.is_dir())
         learn_kind(mut a, key)
-        next.path = join_path(a.listing.path, name)
+        next.path = a.listing.full(e)
         next.when = format_time(entry.mtime, a.ui.prefs.get(P_DATES) == 2)
         next.size = if entry.is_dir() { "" } else { a.ui.size(entry.size) }
         next.kind = match a.kinds.get_view(key) {
@@ -2331,7 +2447,7 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
         let col = LvColumnW { mask: 0x7, fmt: if i == 3 { 1 } else { 0 }, cx: 100, text: wide_static(titles[i]) }
         let _ = Win.send_column(list, 0x1061, i, col)
     }
-    let _ = Win.send_text(search, 0x1501, 1, wide("Filter"))
+    let _ = Win.send_text(search, 0x1501, 1, wide("Search"))
     let info = ShFileInfoW {}
     let images = Win.sh_get_file_info(wide("folder"), ATTR_DIR, mut info, 696, 0x4011)
     // Hides the dotted focus box until the keyboard is used.
@@ -2354,11 +2470,11 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
     }
     if tabs.len() == 0 { tabs.push(a_tab(home_folder())) }
 
-    let ui = Ui { main: h, list, header, address, search, tips, tip_text: tip_text.raw(), icons: images, prefs: settings.prefs }
+    let ui = Ui { main: h, list, header, address, search, tips, tip_text: tip_text.raw(), icons: images, prefs: settings.prefs, titles: [wide_static("Type"), wide_static("Folder")] }
     let app = App {
         ui, tabs: move tabs, current
         listing: Listing.empty(), read_id: 0, loading: false, read_ms: 0, refresh_due: false, watch: 0
-        query: "", page: Page {}, start_folder: settings.folder.clone(), closed_groups: 0, closed_sections: settings.closed_sections
+        query: "", home: home_folder(), looked: 0, hunters: 0, results_id: 0, cut_short: false, stopped: false, clicked: 0, page: Page {}, start_folder: settings.folder.clone(), closed_groups: 0, closed_sections: settings.closed_sections
         sorts: settings.sorts.clone(), closed_tabs: [], may_rename: false, downloads: known_folder(DOWNLOADS_FOLDER) ?? "", preview: Preview {}, drop: .None, drag: Drag {}, select_next: [], rename_next: false, renaming: ""
         places: load_places(settings.pins, settings.prefs), pins: settings.pins.clone(), kinds: Map.new(), icons: Map.new()
         icons_asked: Set.new(), top_hits: [], tool_hits: [], side_hits: [], hot: .None, address_open: false, search_open: false

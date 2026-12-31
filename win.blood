@@ -425,6 +425,7 @@ pub shareable extern service Win {
     // Shell and theme
     fn sh_get_file_info(@ptr path: [u16], attrs: u32, mut info: ShFileInfoW, cb: u32, flags: u32) -> u64 = "SHGetFileInfoW"
     fn sh_get_known_folder(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath"
+    fn co_task_mem_alloc(n: u64) -> u64 = "CoTaskMemAlloc"
     fn co_task_mem_free(p: u64) = "CoTaskMemFree"
     fn co_initialize(reserved: u64, model: u32) -> i32 = "CoInitializeEx"
     fn co_uninitialize() = "CoUninitialize"

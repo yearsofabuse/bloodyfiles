@@ -12,6 +12,8 @@ pub struct Entry {
     name_off: u32
     name_len: u32
     attrs: u32
+    /// Search results only: its folder's place in `Listing.folders`.
+    folder: u32
     size: u64
     /// FILETIME ticks, UTC.
     mtime: u64
@@ -27,6 +29,11 @@ pub struct Listing {
     groups: Vec<Group>
     /// The Win32 error that stopped the read, or 0.
     error: u32
+    /// Search results, which come from many folders: those folders' full paths, and the one they're
+    /// all in, or nothing when that's the whole PC.
+    found: bool
+    folders: Vec<str>
+    root: str
 }
 
 /// A heading, and the `count` files under it, starting at `first` in `order`. Closed ones hide them.
@@ -51,7 +58,51 @@ pub struct Rules {
 }
 
 pub fn Listing.empty() -> Listing {
-    Listing { path: "", names: [], entries: [], order: [], groups: [], error: 0 }
+    Listing { path: "", names: [], entries: [], order: [], groups: [], error: 0, found: false, folders: [], root: "" }
+}
+
+pub fn Listing.of_search(path: str, root: str) -> Listing {
+    let l = Listing.empty()
+    l.path = path.clone()
+    l.root = root.clone()
+    l.found = true
+    l
+}
+
+/// Adds more results of the same search.
+pub fn Listing.add(mut l: Listing, more: Listing) {
+    if more.error != 0 { l.error = more.error }
+    let names = l.names.len().to_u32()
+    let folders = l.folders.len().to_u32()
+    for u in more.names { l.names.push(u) }
+    for f in more.folders { l.folders.push(f.clone()) }
+    for e in more.entries { l.entries.push(Entry { name_off: e.name_off + names, folder: e.folder + folders, ..e }) }
+}
+
+/// A file's full path.
+pub fn Listing.full(l: Listing, entry: u64) -> str {
+    join_path(if l.found { l.folders[l.entries[entry].folder.to_u64()] } else { l.path }, l.name(entry))
+}
+
+/// What tells a file from the others in the list: its name, or its path among search results.
+pub fn Listing.key(l: Listing, entry: u64) -> str { if l.found { l.full(entry) } else { l.name(entry) } }
+
+/// Where a search result is, starting from the folder that was searched.
+pub fn Listing.place(l: Listing, entry: u64) -> str {
+    if !l.found { return "" }
+    let dir = l.folders[l.entries[entry].folder.to_u64()].clone()
+    if l.root.is_empty() { return dir }
+    if dir.len() <= l.root.len() { return leaf_name(dir) }
+    let from = if l.root.ends_with("\\") { l.root.len() } else { l.root.len() + 1 }
+    sub(dir, from, dir.len())
+}
+
+/// Gives a file its new name, after it was renamed.
+pub fn Listing.rename(mut l: Listing, entry: u64, name: str) {
+    let off = l.names.len()
+    for u in std.utf16.utf8_to_utf16(name) { l.names.push(u) }
+    l.entries[entry].name_off = off.to_u32()
+    l.entries[entry].name_len = (l.names.len() - off).to_u32()
 }
 
 /// How many rows the list shows, headings included.
@@ -182,7 +233,9 @@ pub fn Listing.push(mut l: Listing, raw: [u16], attrs: u32, size: u64, mtime: u6
         l.names.push(raw[n])
         n += 1
     }
-    l.entries.push(Entry { name_off: off.to_u32(), name_len: n.to_u32(), attrs, size, mtime })
+    // Results are added folder by folder, so a new one is always in the last.
+    let folder = if l.found && l.folders.len() > 0 { (l.folders.len() - 1).to_u32() } else { 0 }
+    l.entries.push(Entry { name_off: off.to_u32(), name_len: n.to_u32(), attrs, folder, size, mtime })
 }
 
 /// 0 for punctuation, 1 for digits, 2 for letters: the order File Explorer uses.
@@ -247,23 +300,27 @@ priv fn reverse(o: Ordering) -> Ordering {
     }
 }
 
-/// Rebuilds `order`. `fold` is `names` in lower case, unit for unit; `query` is lower case too.
+/// Rebuilds `order`. `fold` is `names` in lower case, unit for unit; `query` is keywords, in lower
+/// case too.
 /// Folders come first unless they're mixed in, and equal keys fall back to the name. Sorting by date with `bounds`
 /// makes groups, and folders then come first in each one.
 pub fn Listing.arrange(mut l: Listing, fold: [u16], rules: Rules, query: [u16], bounds: [u64]) {
     let order: Vec<u32> = Vec.with_capacity(l.entries.len())
+    let words = keywords(query)
     for i in 0..l.entries.len() {
         let e = l.entries[i]
         if (e.attrs & ATTR_HIDDEN) != 0 && (!rules.hidden || ((e.attrs & ATTR_SYSTEM) != 0 && !rules.system)) { continue }
         if rules.hide_dots && !rules.hidden && fold[e.name_off.to_u64()] == '.' { continue }
-        if query.len() > 0 {
+        if words.len() > 0 {
             let from = e.name_off.to_u64()
-            if !contains_units(fold, from, from + e.name_len.to_u64(), query) { continue }
+            if !fits(fold, from, from + e.name_len.to_u64(), words) { continue }
         }
         order.push(i.to_u32())
     }
     let entries: view Vec<Entry> = l.entries
     let grouped = rules.key == .Date && bounds.len() > 0
+    // Search results have a folder column in place of the type.
+    let ranks: Vec<u32> = if l.found && rules.key == .Type { ranks_of(l.folders) } else { [] }
     order.sort_by { a, b =>
         let x = entries[a.to_u64()]
         let y = entries[b.to_u64()]
@@ -271,7 +328,7 @@ pub fn Listing.arrange(mut l: Listing, fold: [u16], rules: Rules, query: [u16], 
             let by_group = date_group(x.mtime, bounds).cmp(date_group(y.mtime, bounds))
             if by_group != .Equal { return if rules.desc { by_group } else { reverse(by_group) } }
         }
-        compare_entries(x, y, fold, rules)
+        compare_entries(x, y, fold, rules, ranks)
     }
     let groups: Vec<Group> = []
     if grouped {
@@ -285,7 +342,27 @@ pub fn Listing.arrange(mut l: Listing, fold: [u16], rules: Rules, query: [u16], 
     l.groups = move groups
 }
 
-priv fn compare_entries(x: Entry, y: Entry, fold: [u16], rules: Rules) -> Ordering {
+/// Each folder's place among them all, by path.
+priv fn ranks_of(folders: Vec<str>) -> Vec<u32> {
+    let low: Vec<str> = []
+    let order: Vec<u32> = []
+    for i in 0..folders.len() {
+        low.push(std.text.ascii_lower_str(folders[i]))
+        order.push(i.to_u32())
+    }
+    order.sort_by { a, b => low[a.to_u64()].cmp(low[b.to_u64()]) }
+    let out: Vec<u32> = Vec.filled(folders.len(), 0)
+    let rank: u32 = 0
+    for i in 0..order.len() {
+        // The same folder can come up twice, when its files arrived in two batches.
+        if i > 0 && low[order[i].to_u64()] != low[order[i - 1].to_u64()] { rank += 1 }
+        out[order[i].to_u64()] = rank
+    }
+    out
+}
+
+/// `ranks` puts folders in order when search results are sorted by where they are.
+priv fn compare_entries(x: Entry, y: Entry, fold: [u16], rules: Rules, ranks: [u32]) -> Ordering {
     if !rules.mixed && x.is_dir() != y.is_dir() {
         return if x.is_dir() { .Less } else { .Greater }
     }
@@ -297,7 +374,9 @@ priv fn compare_entries(x: Entry, y: Entry, fold: [u16], rules: Rules) -> Orderi
         .Name => .Equal
         .Date => x.mtime.cmp(y.mtime)
         .Size => x.size.cmp(y.size)
-        .Type => natural_cmp(fold, ext_start(fold, xf, xt), xt, fold, ext_start(fold, yf, yt), yt)
+        .Type => if ranks.len() > 0 { ranks[x.folder.to_u64()].cmp(ranks[y.folder.to_u64()]) } else {
+            natural_cmp(fold, ext_start(fold, xf, xt), xt, fold, ext_start(fold, yf, yt), yt)
+        }
     }
     let c = if first == .Equal { natural_cmp(fold, xf, xt, fold, yf, yt) } else { first }
     if rules.desc { reverse(c) } else { c }
@@ -375,6 +454,7 @@ pub fn Listing.rows_of(l: Listing, names: Vec<str>) -> Vec<u64> {
 pub fn sub(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
 
 pub fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
     if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
 }
 

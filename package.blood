@@ -1,7 +1,7 @@
 /// bloodyfiles: a small, native Windows file explorer.
 Package {
     name: "bloodyfiles"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "bloodyfiles.main"
     windows: Windows { icon: "bloodyfiles.ico", product: "bloodyfiles", description: "bloodyfiles file explorer" }
     ffi: .Some { value: Ffi {
@@ -21,6 +21,7 @@ Package {
             "CloseThemeData",
             "CoCreateInstance",
             "CoInitializeEx",
+            "CoTaskMemAlloc",
             "CoTaskMemFree",
             "CoUninitialize",
             "CreateActCtxW",
@@ -185,6 +186,7 @@ Package {
             "exe",
             "ico",
             "lnk",
+            "move",
             "pick",
             "properties",
             "recycle",
