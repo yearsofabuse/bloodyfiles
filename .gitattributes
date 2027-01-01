@@ -1,5 +1,6 @@
 * text=auto eol=lf
 *.png binary
+*.webp binary
 *.ico binary
 
 # GitHub doesn't know Blood yet. Its syntax is close enough to Rust to be colored as Rust,

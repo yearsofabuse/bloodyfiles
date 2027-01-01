@@ -16,6 +16,8 @@ Tabs, fast search, glass, a preview pane, Android phones and 76 settings, in one
 
 [Install](#install) · [Features](#features) · [Search](#search) · [Settings](#settings) · [Shortcuts](#shortcuts) · [Build](#build-from-source) · [Contribute](CONTRIBUTING.md)
 
+<img src="docs/images/film.webp" alt="A short silent film: the title dripping blood, the 1.1 MB program fitting on a floppy, 3.5 MB of memory, 100,000 files opening in 0.30 seconds, then the real app searching, switching tabs, showing previews and changing looks">
+
 <img src="docs/images/hero.png" alt="bloodyfiles showing a folder grouped by date, with a picture in the preview pane">
 
 </div>
