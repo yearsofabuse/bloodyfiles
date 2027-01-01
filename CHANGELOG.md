@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 (2026-12-31)
+
+- Android phones show up in the sidebar when you plug them in, under their own name, and leave when you unplug them. Look through their folders, copy files both ways, rename, delete and make folders ([#1](https://github.com/yearsofabuse/bloodyfiles/issues/1))
+- A phone that's locked or only charging says what to tap, and opens by itself once you've done it ([#1](https://github.com/yearsofabuse/bloodyfiles/issues/1))
+- An installer, `bloodyfiles-setup.exe`. It adds bloodyfiles to the Start menu and to folders' right-click menu, updates the version you have, and can be removed in Windows' settings. `bloodyfiles.exe` still runs without installing
+- Fixed copying doing nothing now and then, when another program was using the clipboard at that moment
+
 ## 0.6.0 (2026-12-31)
 
 - The Recycle Bin opens in a tab, with where each file was and when it was deleted. Restore files, delete them for good or empty it, all without File Explorer ([#3](https://github.com/yearsofabuse/bloodyfiles/issues/3))

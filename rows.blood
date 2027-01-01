@@ -22,10 +22,12 @@ fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
     let _ = Win.stretch_blt(dc, 0, 0, all.right, all.bottom, v.dc, 0, 0, 1, 1, 0x00CC_0020)
     v.discard()
     let message = std.hot.try_with_box<App, str>(state_of(h), { a =>
+        // This stays while it looks again, every few seconds.
+        if a.ui.phone && a.listing.error != 0 && a.listing.path == a.tabs[a.current].path { return phone_problem(a.listing.error, a.listing.path) }
         if a.searching() && a.listing.order.len() == 0 { return "Searching…" }
         if a.loading || a.listing.order.len() > 0 { return "" }
         if a.ui.bin { return if a.filter().is_empty() { "The Recycle Bin is empty" } else { "Nothing in the Recycle Bin matches “${a.query}”" } }
-        if a.listing.error == 0 && !a.filter().is_empty() && !a.ui.found { return "Nothing here matches “${a.query}”. Press Enter to look inside the folders too." }
+        if a.listing.error == 0 && !a.filter().is_empty() && !a.ui.found && !a.ui.phone { return "Nothing here matches “${a.query}”. Press Enter to look inside the folders too." }
         if search_of(a.listing.path) is .Some(s) {
             if a.listing.error == 0 && a.listing.entries.len() > 0 && a.filter().is_empty() { return "Only hidden files match. Ctrl+H shows them." }
             if a.listing.error == 0 && !a.filter().is_empty() { return "None of these match “${a.query}”. Press Enter to search for it." }
@@ -39,7 +41,7 @@ fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
     let spot = all.middle(all.width(), ui.px(140))
     let w = Canvas.open(dc, spot, ui.theme)
     w.clear(spot, s.card)
-    w.glyph(ui.huge_glyphs, if ui.found { 0xE721 } else if ui.bin { 0xE74D } else { 0xE8B7 }, Rect { bottom: spot.top + ui.px(60), ..spot }, s.faint)
+    w.glyph(ui.huge_glyphs, if ui.found { 0xE721 } else if ui.bin { 0xE74D } else if ui.phone { 0xE8EA } else { 0xE8B7 }, Rect { bottom: spot.top + ui.px(60), ..spot }, s.faint)
     w.lines(ui.font, message, Rect { top: spot.top + ui.px(76), ..spot }.inset(ui.px(24), 0), s.dim, DT_CENTER)
     w.close()
 }

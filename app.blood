@@ -13,6 +13,8 @@ pub shareable extern service Procs {
     fn list_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
     @c_symbol("bf_props_proc")
     fn props_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    @c_symbol("bf_setup_proc")
+    fn setup_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
 }
 
 const GWLP_USERDATA: i32 = -21
@@ -28,6 +30,8 @@ const TIMER_PREVIEW: u64 = 5
 const TIMER_MINUTE: u64 = 6
 /// Keeps the memory shown in About true.
 const TIMER_ABOUT: u64 = 7
+/// Looks again whether a phone has been unlocked, which it may not tell.
+const TIMER_PHONE: u64 = 8
 
 const LVM_SETIMAGELIST: u32 = 0x1003
 const LVM_GETNEXTITEM: u32 = 0x100C
@@ -137,8 +141,10 @@ fn start_read(h: u64, mut a: App) needs { Win, Threads } {
     let local = tab.path.len() >= 3 && tab.path.byte(1) == ':' && Win.get_drive_type(wide(sub(tab.path, 0, 3))) == 3
     let job = std.hot.box_new_shared<ListJob>(ListJob {
         hwnd: h, id: a.read_id, path: tab.path.clone(), rules: a.rules(), query: a.filter(), bounds: a.bounds()
-        watch: local && a.ui.prefs.on(P_WATCH) && (a.watch == 0 || a.listing.path != tab.path)
+        watch: local && a.ui.prefs.on(P_WATCH) && (a.watch == 0 || a.listing.path != tab.path), fresh: a.listing.path != tab.path
     })
+    // One helper reads a phone, and its files come in like search results.
+    a.hunters = 1
     start_thread(Threads.list_thread(), job)
 }
 
@@ -196,6 +202,8 @@ fn show_tab(h: u64, move a: App, select: str) needs { Win, Threads } {
     let was = a.ui
     a.ui.found = is_search(path)
     a.ui.bin = path == BIN
+    a.ui.phone = is_phone(path)
+    a.ui.phone_top = a.ui.phone && !phone_takes_files(path)
     a.page.sliding = false
     a.grab = -1
     let ui = a.ui
@@ -207,10 +215,11 @@ fn show_tab(h: u64, move a: App, select: str) needs { Win, Threads } {
     a.query = words.clone()
     a.address_open = false
     a.select_next.clear()
+    a.select_until = 0
     if !select.is_empty() { a.select_next.push(select.clone()) }
     a.rename_next = false
     let about = a.page.at == PAGE_ABOUT
-    let title = "${if ui.page || ui.found || ui.bin || !ui.prefs.on(P_TITLE_PATH) { tab_title(path) } else { path.clone() }} - bloodyfiles"
+    let title = "${if ui.page || ui.found || ui.bin || !ui.prefs.on(P_TITLE_PATH) { tab_title(path) } else { plain_path(path) }} - bloodyfiles"
     start_read(h, mut a)
     put(h, move a)
     let _ = Win.show_window(ui.address, 0)
@@ -339,7 +348,8 @@ fn on_listed(h: u64, answer: u64) needs { Win, Gfx, std.Unsafe } {
     let first = a.listing.first_file()
     let shrank = was > 5000 && count * 2 < was
     let rename = a.rename_next && picked.len() == 1
-    a.rename_next = false
+    let locked = a.ui.phone_top && a.listing.error == LOCKED
+    if asked && picked.len() == 0 && Win.get_tick_count() < a.select_until { a.select_next = move names } else { a.rename_next = false }
     put(h, move a)
     let _ = Win.kill_timer(h, TIMER_SLOW)
     show_rows(ui, count, same)
@@ -352,6 +362,7 @@ fn on_listed(h: u64, answer: u64) needs { Win, Gfx, std.Unsafe } {
         set_state(ui.list, first, 1, 1)
     }
     if rename { edit_name(ui, picked[0]) }
+    if locked { let _ = Win.set_timer(h, TIMER_PHONE, 2500, 0) }
     update_status(h)
     // Leaving a huge folder gives its memory back to Windows straight away.
     if shrank { let _ = std.mem.trim_heap() }
@@ -504,7 +515,7 @@ fn first_paths(h: u64) -> Vec<str> needs { Win } {
 
 fn update_status(h: u64) needs { Win } {
     let rows = selected_rows(h)
-    let can_paste = Win.is_clipboard_format(15) != 0
+    let can_paste = files_to_paste()
     let .Some(a) = take(h) else { return }
     let bytes: u64 = 0
     for r in rows {
@@ -512,7 +523,7 @@ fn update_status(h: u64) needs { Win } {
     }
     a.selected = rows.len()
     a.selected_bytes = bytes
-    a.can_paste = can_paste && !a.ui.has_folders()
+    a.can_paste = can_paste && !a.ui.has_folders() && !a.ui.phone_top
     let only = if rows.len() == 1 { a.listing.entry_at(rows[0]) } else { Option<u64>.None }
     a.start_preview(only)
     let wait = a.ui.prefs.on(P_PREVIEW) && only.is_some() && a.preview.bitmap == 0 && a.preview.text.is_empty()
@@ -685,6 +696,11 @@ fn delete_selected(h: u64, for_good: bool) needs { Win, std.sys.Fs } {
         start_job(h, Job { verb: "unbin", arg: "", paths: move paths })
         return
     }
+    if ui_of(h).phone {
+        // Phones have no Recycle Bin, so Windows asks.
+        if !ui_of(h).phone_top { start_job(h, Job { verb: "delete", arg: "", paths: move paths }) }
+        return
+    }
     if pref(h, P_DELETE) == 1 { forever = true }
     // Windows itself asks before deleting for good.
     if !forever && pref(h, P_ASK_DELETE) == 1 {
@@ -695,9 +711,18 @@ fn delete_selected(h: u64, for_good: bool) needs { Win, std.sys.Fs } {
 }
 
 /// Puts files on the clipboard the way File Explorer does, so the two can paste each other's.
-fn copy_files(h: u64, cut: bool) needs { Win, std.Unsafe } {
+fn copy_files(h: u64, cut: bool) needs { Win, std.Unsafe, std.sys.Fs } {
     let (paths, _) = selected_paths(h)
-    if paths.len() == 0 || ui_of(h).bin { return }
+    let ui = ui_of(h)
+    if paths.len() == 0 || ui.bin { return }
+    if ui.phone {
+        if cut || ui.phone_top || !open_clipboard_soon(h) { return }
+        let _ = Win.empty_clipboard()
+        set_clipboard(phone_format(), wide(std.text.join(paths, "\n")))
+        let _ = Win.close_clipboard()
+        start_job(h, Job { verb: "share", arg: "", paths: move paths })
+        return
+    }
     // DROPFILES: a 20 byte header, then each path with its NUL, then one more NUL.
     let units: Vec<u16> = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0]
     for p in paths {
@@ -705,7 +730,7 @@ fn copy_files(h: u64, cut: bool) needs { Win, std.Unsafe } {
     }
     units.push(0)
     let effect: Vec<u16> = [if cut { 2 } else { 5 }, 0]
-    if Win.open_clipboard(h) == 0 { return }
+    if !open_clipboard_soon(h) { return }
     let _ = Win.empty_clipboard()
     set_clipboard(15, units)
     set_clipboard(Win.register_clipboard_format(wide("Preferred DropEffect")), effect)
@@ -713,7 +738,7 @@ fn copy_files(h: u64, cut: bool) needs { Win, std.Unsafe } {
 }
 
 fn copy_text(h: u64, s: str) needs { Win, std.Unsafe } {
-    if Win.open_clipboard(h) == 0 { return }
+    if !open_clipboard_soon(h) { return }
     let _ = Win.empty_clipboard()
     set_clipboard(13, wide(s))
     let _ = Win.close_clipboard()
@@ -730,8 +755,9 @@ fn set_clipboard(format: u32, units: Vec<u16>) needs { Win, std.Unsafe } {
 
 fn paste_files(h: u64) needs { Win, std.Unsafe, std.sys.Fs } {
     let dest = shown_folder(current_path(h))
-    if dest.is_empty() || Win.is_clipboard_format(15) == 0 || Win.open_clipboard(h) == 0 { return }
-    let paths = files_in(Win.get_clipboard_data(15))
+    if dest.is_empty() || ui_of(h).phone_top || !files_to_paste() || !open_clipboard_soon(h) { return }
+    let paths = phone_files_in(Win.get_clipboard_data(phone_format()))
+    if paths.len() == 0 { paths = files_in(Win.get_clipboard_data(15)) }
     let moving = false
     let effect = Win.get_clipboard_data(Win.register_clipboard_format(wide("Preferred DropEffect")))
     if effect != 0 {
@@ -740,14 +766,19 @@ fn paste_files(h: u64) needs { Win, std.Unsafe, std.sys.Fs } {
     }
     let _ = Win.close_clipboard()
     if paths.len() == 0 { return }
+    if is_phone(dest) { moving = false }
     // Cutting and pasting in the same folder changes nothing.
     if moving && same_parent(paths) && (parent_path(paths[0]) ?? "") == dest { return }
     start_job(h, Job { verb: if moving { "paste-move" } else { "copy" }, arg: move dest, paths: move paths })
 }
 
-fn new_folder(h: u64) needs { Win, Threads } {
+fn new_folder(h: u64) needs { Win, Threads, std.sys.Fs } {
     let dir = shown_folder(current_path(h))
     if dir.is_empty() { return }
+    if is_phone(dir) {
+        if phone_takes_files(dir) { new_phone_folder(h, dir) }
+        return
+    }
     let name = "New folder"
     let n: u64 = 1
     while path_attributes(join_path(dir, name)).is_some() && n < 1000 {
@@ -767,7 +798,7 @@ fn new_folder(h: u64) needs { Win, Threads } {
 
 fn new_file(h: u64) needs { Win, Threads } {
     let dir = shown_folder(current_path(h))
-    if dir.is_empty() { return }
+    if dir.is_empty() || is_phone(dir) { return }
     let name = "New text file.txt"
     let n: u64 = 1
     while path_attributes(join_path(dir, name)).is_some() && n < 1000 {
@@ -801,7 +832,7 @@ fn edit_name(ui: Ui, row: u64) needs { Win, Gfx } {
         a.may_rename = true
         true
     })
-    if ui.bin { return }
+    if ui.bin || ui.phone_top { return }
     let edit = Win.send_message(ui.list, LVM_EDITLABEL, row, 0).to_u64()
     if edit != 0 { solid(edit, true) }
 }
@@ -825,7 +856,7 @@ fn select_stem(h: u64) needs { Win } {
     let _ = Win.send_message(edit, 0xB1, 0, end.to_i64())
 }
 
-fn finish_rename(h: u64, text: std.ffi.MutPtr<u16>) needs { Win, Threads, std.Unsafe } {
+fn finish_rename(h: u64, text: std.ffi.MutPtr<u16>) needs { Win, Threads, std.Unsafe, std.sys.Fs } {
     let .Some(a) = take(h) else { return }
     let from = std.mem.take(mut a.renaming)
     put(h, move a)
@@ -836,8 +867,17 @@ fn finish_rename(h: u64, text: std.ffi.MutPtr<u16>) needs { Win, Threads, std.Un
         warn(h, why)
         return
     }
-    if extension_of(name) != extension_of(leaf_name(from)) && pref(h, P_ASK_EXTENSION) == 1 && !is_folder(from) {
+    if extension_of(name) != extension_of(leaf_name(from)) && pref(h, P_ASK_EXTENSION) == 1 && !is_folder(from) && !is_phone(from) {
         if !confirm(h, "Change the file's extension? It may stop opening with the right program.") { return }
+    }
+    if is_phone(from) {
+        let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+            a.select_next = [name.clone()]
+            a.select_until = Win.get_tick_count() + 10_000
+            true
+        })
+        start_job(h, Job { verb: "rename", arg: move name, paths: [move from] })
+        return
     }
     let to = join_path(parent_path(from) ?? "", name)
     if Win.move_file(wide_path(from), wide_path(to), 0) == 0 {
@@ -865,7 +905,7 @@ fn open_address(h: u64) needs { Win } {
     let .Some(a) = take(h) else { return }
     a.address_open = true
     let ui = a.ui
-    let path = if ui.bin { BIN_TITLE } else { near_folder(a.tabs[a.current].path) }
+    let path = if ui.bin { BIN_TITLE } else { plain_path(near_folder(a.tabs[a.current].path)) }
     put(h, move a)
     let _ = Win.set_window_text(ui.address, wide(path))
     place_children(h)
@@ -917,6 +957,13 @@ fn go_to_typed(h: u64, box: u64) needs { Win, Threads, std.Unsafe, std.sys.Fs } 
         go(h, BIN, "", .New)
         return
     }
+    let phone = std.hot.try_with_box<App, str>(state_of(h), { a => typed_phone(typed, a.places) ?? "" }) ?? ""
+    if !phone.is_empty() {
+        focus_files(h)
+        close_address(h)
+        go(h, phone, "", .New)
+        return
+    }
     let buf: Vec<u16> = Vec.filled(32768, 0)
     let _ = Win.expand_environment(wide(typed), mut buf, 32768)
     let .Some(path) = typed_path(from_wide(buf), near_folder(current_path(h))) else {
@@ -960,6 +1007,11 @@ fn on_search(h: u64) needs { Win, std.Unsafe } {
 // ---------------------------------------------------------------------------------------------
 
 fn new_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    if ui_of(h).phone {
+        // Folders are all that can be made there.
+        new_folder(h)
+        return
+    }
     let picked = show_commands(h, [(CMD_NEW_FOLDER, "&Folder\tCtrl+Shift+N"), (CMD_NEW_FILE, "&Text file")], .Tool(CMD_NEW))
     run_command(h, picked)
 }
@@ -1003,7 +1055,7 @@ fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std
         return
     }
     let found = ui_of(h).found
-    let can_paste = Win.is_clipboard_format(15) != 0 && !found
+    let can_paste = files_to_paste() && !found
     if paths.len() == 0 {
         let hidden = pref(h, P_HIDDEN) == 1
         if !found {
@@ -1038,11 +1090,13 @@ fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std
         // Windows only shows its own menu for files that are in the same folder.
         if !found || same_parent(paths) { items.push((CMD_MORE, "More options…")) }
     }
+    if ui_of(h).phone { items = phone_menu(items, ui_of(h).phone_top) }
     run_command(h, show_commands(h, items, under))
 }
 
 fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
-    if ui_of(h).bin && !works_in_bin(id) { return }
+    let ui = ui_of(h)
+    if (ui.bin && !works_in_bin(id)) || (ui.phone && !works_on_phone(id, ui.phone_top)) { return }
     match id {
         CMD_RESTORE => restore_selected(h)
         CMD_EMPTY => empty_bin(h)
@@ -1078,8 +1132,10 @@ fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.
         CMD_COPY => copy_files(h, false)
         CMD_PASTE => paste_files(h)
         CMD_COPY_PATH => {
-            let (paths, _) = if ui_of(h).bin { (first_paths(h), false) } else { selected_paths(h) }
-            copy_text(h, if paths.len() == 0 { near_folder(current_path(h)) } else { std.text.join(paths, "\r\n") })
+            let (paths, _) = if ui.bin { (first_paths(h), false) } else { selected_paths(h) }
+            if paths.len() == 0 { paths = [near_folder(current_path(h))] }
+            for i in 0..paths.len() { paths[i] = plain_path(paths[i]) }
+            copy_text(h, std.text.join(paths, "\r\n"))
         }
         CMD_RENAME => begin_rename(h)
         CMD_DELETE => delete_selected(h, false)
@@ -1114,6 +1170,7 @@ fn place_menu(h: u64, i: u64) needs { Win, Gfx, Threads, std.Unsafe, std.sys.Fs 
     let items: Vec<(i32, str)> = [(CMD_OPEN, "&Open"), (CMD_OPEN_TAB, "Open in new &tab"), (CMD_TERMINAL, "Open in Ter&minal")]
     if pinned { items.push((CMD_UNPIN, "&Unpin")) }
     items.push((CMD_PROPERTIES, "P&roperties"))
+    if is_phone(path) { items = phone_menu(items, true) }
     match show_commands(h, items, .None) {
         CMD_OPEN => go(h, path, "", .New)
         CMD_OPEN_TAB => open_beside(h, path)
@@ -1226,7 +1283,8 @@ fn on_rows_coming(h: u64, from: i32, to: i32) needs { Win, Threads } {
             }
             // Folders with a custom icon are marked read-only or system.
             let special = entry.is_dir() && (entry.attrs & 0x5) != 0
-            if !own && !special { continue }
+            // Fetching an icon from a phone would copy the whole file.
+            if (!own && !special) || a.ui.phone { continue }
             let id = a.listing.key(e)
             if !a.icons_asked.contains(id) {
                 let _ = a.icons_asked.insert(id.clone())
@@ -1496,7 +1554,7 @@ fn move_tip(h: u64) needs { Win, std.Unsafe } {
 
 fn tab_tip(path: str) -> str {
     if search_of(path) is .Some(s) { return "“${s.words}” ${s.where_text()}" }
-    shown_folder(path)
+    plain_path(shown_folder(path))
 }
 
 /// What a button does, for those that don't say so themselves.
@@ -1567,7 +1625,7 @@ fn on_click(h: u64, hit: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sy
         }
         .Address => open_address(h)
         .Search => open_search(h)
-        .Scope => scope_menu(h, .Scope)
+        .Scope => if ui_of(h).phone { open_search(h) } else { scope_menu(h, .Scope) }
         .ClearSearch => clear_search(h)
         .Place(i) => {
             let path = std.hot.try_with_box<App, str>(state_of(h), { a => if i < a.places.len() { a.places[i].path.clone() } else { "" } }) ?? ""
@@ -1653,7 +1711,8 @@ pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe
     }
     if in_search {
         // In the Recycle Bin, the box only narrows down what's there, unless it's a path.
-        let goes = !ui.page && (!ui.bin || clean_path(window_text(ui.search)).is_some())
+        // Nor on a phone, which would take ages to look through.
+        let goes = !ui.page && ((!ui.bin && !ui.phone) || clean_path(window_text(ui.search)).is_some())
         match k {
             0x1B => {
                 clear_search(h)
@@ -1947,41 +2006,19 @@ fn dress_edge(h: u64, ui: Ui) needs { Win, Gfx } {
 /// Glass, fonts and colors for the settings and the monitor's scale.
 fn dress(h: u64) needs { Win, Gfx } {
     let prefs = ui_of(h).prefs
-    let zooms: [u32; 6] = [80, 90, 100, 110, 125, 150]
-    let dpi = Win.get_dpi_for_window(h) * zooms[prefs.get(P_ZOOM).to_u64()] / 100
+    let dpi = scaled_dpi(h, prefs)
     let scale = Ui { dpi, ..ui_of(h) }
     let small: i32 = 16
     let tall: i32 = 16
     let _ = Win.image_list_size(scale.icons, mut small, mut tall)
     let info = ShFileInfoW {}
     let big = if scale.px(16) > small + 2 { Win.sh_get_file_info(wide("folder"), ATTR_DIR, mut info, 696, 0x4010) } else { 0 }
-    let theme = prefs.get(P_THEME)
-    let dark = if theme == 0 {
-        reg_dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1) == 0
-    } else {
-        theme != THEME_LIGHT
-    }
+    let dark = wants_dark(prefs)
     let glass = dress_frame(h, prefs, dark)
     let .Some(a) = take(h) else { return }
     let old = a.ui
     let ui = Ui { dpi, dark, glass, big_icons: big, system_accent: windows_accent(), ..old }
-    ui.recolor()
-    let faces: Vec<str> = ["Segoe UI Variable Text", "Segoe UI", "Bahnschrift", "Cascadia Mono", "Trebuchet MS", "Verdana"]
-    let own = prefs.get(P_FONT) == 0
-    let face = faces[prefs.get(P_FONT).to_u64()].clone()
-    // Verdana and Cascadia are wide, so they're drawn a little smaller.
-    let less: i32 = if prefs.get(P_FONT) == 3 || prefs.get(P_FONT) == 5 { 1 } else { 0 }
-    ui.font = make_font(ui, 14 - less, 400, face, 5)
-    ui.bold = make_font(ui, 14 - less, 600, face, 5)
-    ui.small = make_font(ui, 12 - less, 400, if own { "Segoe UI Variable Small" } else { face.clone() }, 5)
-    ui.title = make_font(ui, 22 - less, 600, if own { "Segoe UI Variable Display" } else { face }, 5)
-    ui.mono = make_font(ui, 12, 400, "Consolas", 5)
-    ui.tall = make_font(ui, 21, 400, "Segoe UI Variable Text", 5)
-    // Plain smoothing: ClearType puts coloured edges on thin symbols.
-    ui.glyphs = make_font(ui, 16, 400, "Segoe Fluent Icons", 4)
-    ui.tiny_glyphs = make_font(ui, 11, 400, "Segoe Fluent Icons", 4)
-    ui.huge_glyphs = make_font(ui, 40, 400, "Segoe Fluent Icons", 4)
-    ui.theme = Gfx.open_theme(h, wide("TEXTSTYLE"))
+    ui.load_fonts(h)
     // A list control's rows are as tall as its images, so this empty list sets the height.
     ui.spacer = Win.image_list_create(ui.px(36), by_width(ui, P_ROWS, 24, 30, 38), 0x20, 1, 1)
     a.ui = ui
@@ -2011,8 +2048,7 @@ fn dress(h: u64) needs { Win, Gfx } {
     let _ = Win.send_message(ui.tips, 0x418, 0, ui.px(420).to_i64())
     if old.font != 0 {
         let _ = Win.image_list_destroy(old.spacer)
-        let _ = Gfx.close_theme(old.theme)
-        for o in [old.font, old.bold, old.small, old.mono, old.title, old.tall, old.glyphs, old.tiny_glyphs, old.huge_glyphs] { let _ = Win.delete_object(o) }
+        old.drop_fonts()
     }
     // Properties windows use the same fonts and colors.
     let other: u64 = 0
@@ -2021,6 +2057,46 @@ fn dress(h: u64) needs { Win, Gfx } {
         if other == 0 { break }
         let _ = Win.post_message(other, WM_DRESS, 0, 0)
     }
+}
+
+/// The monitor's scale and the size chosen in Settings, together.
+fn scaled_dpi(h: u64, prefs: Prefs) -> u32 needs { Win } {
+    let zooms: [u32; 6] = [80, 90, 100, 110, 125, 150]
+    Win.get_dpi_for_window(h) * zooms[prefs.get(P_ZOOM).to_u64()] / 100
+}
+
+fn wants_dark(prefs: Prefs) -> bool needs { Win } {
+    let theme = prefs.get(P_THEME)
+    if theme != 0 { return theme != THEME_LIGHT }
+    reg_dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1) == 0
+}
+
+/// Makes the fonts for this scale and the chosen typeface, and works out the accent color.
+fn Ui.load_fonts(mut ui: Ui, h: u64) needs { Win, Gfx } {
+    ui.recolor()
+    let chosen = ui.prefs.get(P_FONT)
+    let faces: Vec<str> = ["Segoe UI Variable Text", "Segoe UI", "Bahnschrift", "Cascadia Mono", "Trebuchet MS", "Verdana"]
+    let own = chosen == 0
+    let face = faces[chosen.to_u64()].clone()
+    // Verdana and Cascadia are wide, so they're drawn a little smaller.
+    let less: i32 = if chosen == 3 || chosen == 5 { 1 } else { 0 }
+    ui.font = make_font(ui, 14 - less, 400, face, 5)
+    ui.bold = make_font(ui, 14 - less, 600, face, 5)
+    ui.small = make_font(ui, 12 - less, 400, if own { "Segoe UI Variable Small" } else { face.clone() }, 5)
+    ui.title = make_font(ui, 22 - less, 600, if own { "Segoe UI Variable Display" } else { face }, 5)
+    ui.mono = make_font(ui, 12, 400, "Consolas", 5)
+    ui.tall = make_font(ui, 21, 400, "Segoe UI Variable Text", 5)
+    // Plain smoothing: ClearType puts coloured edges on thin symbols.
+    ui.glyphs = make_font(ui, 16, 400, "Segoe Fluent Icons", 4)
+    ui.tiny_glyphs = make_font(ui, 11, 400, "Segoe Fluent Icons", 4)
+    ui.huge_glyphs = make_font(ui, 40, 400, "Segoe Fluent Icons", 4)
+    ui.theme = Gfx.open_theme(h, wide("TEXTSTYLE"))
+}
+
+fn Ui.drop_fonts(ui: Ui) needs { Win, Gfx } {
+    if ui.font == 0 { return }
+    let _ = Gfx.close_theme(ui.theme)
+    for o in [ui.font, ui.bold, ui.small, ui.mono, ui.title, ui.tall, ui.glyphs, ui.tiny_glyphs, ui.huge_glyphs] { let _ = Win.delete_object(o) }
 }
 
 fn make_font(ui: Ui, size: i32, weight: i32, face: str, smoothing: u32) -> u64 needs { Win } {
@@ -2259,6 +2335,11 @@ fn on_timer(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys
         TIMER_STATUS => update_status(h)
         TIMER_PLACES => {
             reload_places(h)
+            check_phone(h)
+        }
+        TIMER_PHONE => {
+            let locked = std.hot.try_with_box<App, bool>(state_of(h), { a => a.ui.phone_top && a.listing.error == LOCKED && !a.loading }) ?? false
+            if locked { refresh(h) }
         }
         TIMER_ABOUT => update_about(h)
         // A slow folder: stop showing the last one's files.
@@ -2277,6 +2358,15 @@ fn on_timer(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys
     }
 }
 
+/// After something was plugged in or pulled out: a phone's folder may be gone, or back.
+fn check_phone(h: u64) needs { Win, Threads } {
+    let ui = ui_of(h)
+    if !ui.phone { return }
+    let there = find_phone(current_path(h)).is_some()
+    let good = std.hot.try_with_box<App, bool>(state_of(h), { a => a.listing.error == 0 && a.listing.entries.len() > 0 }) ?? false
+    if !there || !good { refresh(h) }
+}
+
 /// Re-reads the folder shortly. A busy one is re-read at most a fifth of the time.
 fn refresh_soon(h: u64) needs { Win } {
     let wait = std.hot.try_with_box_mut<App, u64>(state_of(h), { a =>
@@ -2293,7 +2383,8 @@ fn refresh_unwatched(h: u64) needs { Win, Threads, std.Unsafe } {
         drop_missing(h)
         return
     }
-    let blind = std.hot.try_with_box<App, bool>(state_of(h), { a => a.watch == 0 && !a.loading }) ?? false
+    // A phone's folder may have been read just before the job finished, so that starts over.
+    let blind = std.hot.try_with_box<App, bool>(state_of(h), { a => a.watch == 0 && (!a.loading || is_phone(a.tabs[a.current].path)) }) ?? false
     if blind { refresh(h) }
 }
 
@@ -2452,7 +2543,7 @@ fn load_preview(h: u64) needs { Win, Threads, std.sys.Fs } {
     }) ?? ("", 0, 0, false)
     if !open || path.is_empty() { return }
     let prefs = ui_of(h).prefs
-    if prefs.on(P_TEXT_SHOWN) && is_text_name(leaf_name(path)) {
+    if prefs.on(P_TEXT_SHOWN) && is_text_name(leaf_name(path)) && !is_phone(path) {
         start_thread(Threads.text_thread(), std.hot.box_new_shared<TextJob>(TextJob { hwnd: h, id, path }))
     } else if prefs.on(P_PICTURES_SHOWN) {
         start_job(h, Job { verb: "thumb", arg: "$id|$size|$h", paths: [move path] })
@@ -2581,7 +2672,7 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
         ui, tabs: move tabs, current
         listing: Listing.empty(), read_id: 0, loading: false, read_ms: 0, refresh_due: false, watch: 0
         query: "", home: home_folder(), looked: 0, hunters: 0, results_id: 0, cut_short: false, stopped: false, clicked: 0, page: Page {}, start_folder: settings.folder.clone(), closed_groups: 0, closed_sections: settings.closed_sections
-        sorts: settings.sorts.clone(), closed_tabs: [], may_rename: false, downloads: known_folder(DOWNLOADS_FOLDER) ?? "", preview: Preview {}, drop: .None, drag: Drag {}, select_next: [], rename_next: false, renaming: ""
+        sorts: settings.sorts.clone(), closed_tabs: [], may_rename: false, downloads: known_folder(DOWNLOADS_FOLDER) ?? "", preview: Preview {}, drop: .None, drag: Drag {}, select_next: [], rename_next: false, select_until: 0, renaming: ""
         places: load_places(settings.pins, settings.prefs), pins: settings.pins.clone(), kinds: Map.new(), icons: Map.new()
         icons_asked: Set.new(), top_hits: [], tool_hits: [], side_hits: [], hot: .None, menu: Menu {}, address_open: false, search_open: false
         selected: 0, selected_bytes: 0, can_paste: false, scroll: ScrollInfo {}, grab: -1, cut: Point {}, side_scroll: 0, side_height: 0, width: 0, height: 0
@@ -2603,6 +2694,7 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
     let _ = Win.set_window_pos(h, 0, 0, 0, width * 2 - inside.right, height * 2 - inside.bottom, 0x16)
     on_size(h)
     accept_drops(h)
+    watch_phones(h)
     if take(h) is .Some(a) {
         let b = move a
         show_tab(h, move b, "")

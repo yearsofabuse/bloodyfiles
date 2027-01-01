@@ -1,0 +1,253 @@
+/// Installing and removing. `bloodyfiles-setup.exe` is this same program: under that name it copies itself
+/// to a folder and tells Windows about it. Everything is for one person, so it never needs administrator
+/// rights, and everything it writes is taken away again by `--uninstall`.
+namespace bloodyfiles
+
+const HOME_PAGE: str = "https://github.com/yearsofabuse/bloodyfiles"
+const PROGRAM: str = "bloodyfiles.exe"
+/// Windows' list of installed apps, and the names that work in its Run box.
+const APP_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\bloodyfiles"
+const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\bloodyfiles.exe"
+
+const START_MENU_FOLDER: Guid = Guid { a: 0xA77F5D77, b: 0x2E2B, c: 0x44C3, d: [0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51] }
+const CLSID_LINK: Guid = Guid { a: 0x00021401, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const IID_LINK: Guid = Guid { a: 0x000214F9, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const IID_LINK_FILE: Guid = Guid { a: 0x0000010B, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+
+/// What to install, and where.
+pub struct Choices {
+    folder: str
+    start: bool = true
+    desktop: bool = false
+    menu: bool = true
+}
+
+/// Whether a program with this name opens the installer. A browser may have added a number to it.
+pub fn is_setup_name(exe: str) -> bool { std.text.ascii_lower_str(leaf_name(exe)).starts_with("bloodyfiles-setup") }
+
+/// A folder someone picked. It gets one of its own inside, unless it has that name already.
+pub fn install_folder(picked: str) -> str {
+    if std.text.eq_ignore_ascii_case(leaf_name(picked), "bloodyfiles") { picked.clone() } else { join_path(picked, "bloodyfiles") }
+}
+
+/// Where a folder's right-click menu is kept: for a folder, the empty space in one, and a drive. And what
+/// Windows puts in the command for the folder's path.
+pub fn menu_keys() -> Vec<(str, str)> {
+    [("Software\\Classes\\Directory\\shell\\bloodyfiles", "%1"), ("Software\\Classes\\Directory\\Background\\shell\\bloodyfiles", "%V"), ("Software\\Classes\\Drive\\shell\\bloodyfiles", "%1")]
+}
+
+/// The version that's installed, or an empty text.
+fn installed_version() -> str needs { Win } { reg_text(APP_KEY, "DisplayVersion") }
+
+/// What to offer: what's installed now, or else the usual.
+fn usual_choices() -> Choices needs { Win, Shell, Com, std.Unsafe, std.sys.Fs } {
+    let folder = reg_text(APP_KEY, "InstallLocation")
+    if installed_version().is_empty() || folder.is_empty() {
+        let base = known_folder(LOCAL_APP_DATA) ?? "C:\\"
+        return Choices { folder: join_path(join_path(base, "Programs"), "bloodyfiles") }
+    }
+    let exe = join_path(folder, PROGRAM)
+    Choices { start: links_to(link_file(START_MENU_FOLDER), exe), desktop: links_to(link_file(DESKTOP_FOLDER), exe), menu: !reg_text(menu_keys()[0].0, "").is_empty(), folder }
+}
+
+/// Installs it, or puts this version in the place of another. Answers what went wrong, or an empty text.
+fn install(c: Choices) -> str needs { Win, Shell, Com, std.Unsafe, std.sys.Fs } {
+    let exe = join_path(c.folder, PROGRAM)
+    let before = reg_text(APP_KEY, "InstallLocation")
+    let wrong = put_program(c.folder)
+    if !wrong.is_empty() { return wrong }
+    // Installed somewhere else until now: that copy goes.
+    if !before.is_empty() && !std.text.eq_ignore_ascii_case(before, c.folder) { let _ = remove_program(before) }
+    reg_set(APP_KEY, "DisplayName", "bloodyfiles")
+    reg_set(APP_KEY, "DisplayVersion", VERSION)
+    reg_set(APP_KEY, "Publisher", "yearsofabuse")
+    reg_set(APP_KEY, "DisplayIcon", exe)
+    reg_set(APP_KEY, "InstallLocation", c.folder)
+    reg_set(APP_KEY, "UninstallString", "\"$exe\" --uninstall")
+    reg_set(APP_KEY, "QuietUninstallString", "\"$exe\" --uninstall --quiet")
+    reg_set(APP_KEY, "URLInfoAbout", HOME_PAGE)
+    reg_set_number(APP_KEY, "EstimatedSize", (file_size(exe) / 1024).to_u32())
+    reg_set_number(APP_KEY, "NoModify", 1)
+    reg_set_number(APP_KEY, "NoRepair", 1)
+    reg_set(RUN_KEY, "", exe)
+    let said = "Couldn't read what was installed back from the registry, so Windows won't list bloodyfiles."
+    if installed_version() != VERSION { return said }
+    for (place, wanted) in [(START_MENU_FOLDER, c.start), (DESKTOP_FOLDER, c.desktop)] {
+        let link = link_file(place)
+        if wanted { make_link(link, exe, c.folder) } else { drop_link(link, exe) }
+    }
+    for (key, path) in menu_keys() {
+        if c.menu {
+            reg_set(key, "", "Open in bloodyfiles")
+            reg_set(key, "Icon", exe)
+            reg_set("$key\\command", "", "\"$exe\" \"$path\"")
+        } else {
+            let _ = Win.reg_delete_tree(HKCU, wide(key))
+        }
+    }
+    ""
+}
+
+/// Copies this program there. One that's running can't be overwritten, but it can be renamed.
+fn put_program(folder: str) -> str needs { Win, std.Unsafe, std.sys.Fs } {
+    let to = join_path(folder, PROGRAM)
+    let own = exe_path()
+    if std.text.eq_ignore_ascii_case(own, to) { return "" }
+    let .Ok(bytes) = try std.sys.Fs.read(own) else { return "Couldn't read the setup program." }
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() && !is_folder(folder) { return "Windows won't let you make that folder. Pick another one." }
+    close_windows_of(to)
+    let aside = sweep_old(folder)
+    let replacing = path_attributes(to).is_some()
+    if replacing {
+        if Win.move_file(wide_path(to), wide_path(aside), 0) == 0 { return "Couldn't replace the version that's there. ${error_text(Win.get_last_error())}" }
+    }
+    if (try std.sys.Fs.write(to, bytes)).is_err() {
+        if replacing { let _ = Win.move_file(wide_path(aside), wide_path(to), 1) }
+        return "Couldn't write to that folder. Pick another one."
+    }
+    let _ = sweep_old(folder)
+    ""
+}
+
+/// Removes versions that were put aside, except any that are still running. Answers a name that's free.
+fn sweep_old(folder: str) -> str needs { Win, std.sys.Fs } {
+    let free = ""
+    for i in 1..10u32 {
+        let old = join_path(folder, "bloodyfiles-old-$i.exe")
+        let _ = try std.sys.Fs.remove(old)
+        if free.is_empty() && path_attributes(old).is_none() { free = old }
+    }
+    free
+}
+
+/// Takes everything away again. Files that aren't bloodyfiles' own stay, and then so does their folder.
+/// Answers what went wrong, or an empty text.
+fn uninstall(with_settings: bool) -> str needs { Win, Shell, Com, std.Unsafe, std.sys.Fs } {
+    let folder = reg_text(APP_KEY, "InstallLocation")
+    if folder.is_empty() { return "bloodyfiles isn't installed for you on this PC." }
+    // An open window would write its settings again.
+    close_windows_of(join_path(folder, PROGRAM))
+    for (key, _) in menu_keys() { let _ = Win.reg_delete_tree(HKCU, wide(key)) }
+    let _ = Win.reg_delete_tree(HKCU, wide(RUN_KEY))
+    if with_settings {
+        let _ = try std.sys.Fs.remove(join_path(folder, "settings.txt"))
+        let own = join_path(known_folder(LOCAL_APP_DATA) ?? "C:\\", "bloodyfiles")
+        let _ = try std.sys.Fs.remove(join_path(own, "settings.txt"))
+        let _ = Win.remove_directory(wide_path(own))
+    }
+    let wrong = remove_program(folder)
+    if wrong.is_empty() { let _ = Win.reg_delete_tree(HKCU, wide(APP_KEY)) }
+    wrong
+}
+
+/// Removes an installed copy and the shortcuts to it, and its folder if nothing else is in there. Answers
+/// what went wrong, or an empty text.
+fn remove_program(folder: str) -> str needs { Win, Shell, Com, std.Unsafe, std.sys.Fs } {
+    let exe = join_path(folder, PROGRAM)
+    close_windows_of(exe)
+    for place in [START_MENU_FOLDER, DESKTOP_FOLDER] { drop_link(link_file(place), exe) }
+    let _ = sweep_old(folder)
+    if path_attributes(exe).is_some() && (try std.sys.Fs.remove(exe)).is_err() {
+        // It may be this very program, and Windows won't delete one that's running. It can be moved, and Windows
+        // clears out its temporary files by itself.
+        let away = join_path(clean_path(temp_dir()) ?? "C:\\", "bloodyfiles-removed-${Win.get_tick_count()}.exe")
+        if Win.move_file(wide_path(exe), wide_path(away), 0) == 0 { return "Couldn't remove the program from $folder. ${error_text(Win.get_last_error())}" }
+    }
+    let _ = Win.remove_directory(wide_path(folder))
+    ""
+}
+
+/// Closes the windows of an installed copy and waits a moment for them, as their helpers need its file.
+fn close_windows_of(exe: str) needs { Win } {
+    let left: Vec<u64> = []
+    for (w, process) in windows_of(exe) {
+        let _ = Win.post_message(w, 0x10, 0, 0)
+        left.push(process)
+    }
+    for process in left {
+        let _ = Win.wait_one(process, 3000)
+        let _ = Win.close_handle(process)
+    }
+}
+
+/// The open windows of a copy of bloodyfiles, with a handle to each one's process, to be closed.
+fn windows_of(exe: str) -> Vec<(u64, u64)> needs { Win } {
+    let out: Vec<(u64, u64)> = []
+    let w: u64 = 0
+    loop {
+        w = Win.find_window_after(0, w, wide("bloodyfiles"), 0)
+        if w == 0 { break }
+        let id: u32 = 0
+        let _ = Win.get_window_process(w, mut id)
+        // SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION
+        let process = Win.open_process(0x10_1000, 0, id)
+        if process == 0 { continue }
+        let buf: Vec<u16> = Vec.filled(1024, 0)
+        let n: u32 = 1024
+        let _ = Win.get_process_path(process, 0, mut buf, mut n)
+        if std.text.eq_ignore_ascii_case(from_wide(buf), exe) { out.push((w, process)) } else { let _ = Win.close_handle(process) }
+    }
+    out
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.stat(path) ?? return 0).len }
+
+// ---------------------------------------------------------------------------------------------
+// Shortcuts
+// ---------------------------------------------------------------------------------------------
+
+fn link_file(place: Guid) -> str needs { Win, std.Unsafe } { join_path(known_folder(place) ?? "", "bloodyfiles.lnk") }
+
+fn make_link(file: str, exe: str, folder: str) needs { Win, Shell, Com, std.Unsafe } {
+    let link: u64 = 0
+    let saved: u64 = 0
+    if Shell.co_create_instance(CLSID_LINK, 0, 1, IID_LINK, mut link) < 0 { return }
+    defer release(link)
+    let _ = Com.set_text(method(link, 20), link, wide(exe))
+    let _ = Com.set_text(method(link, 9), link, wide(folder))
+    let _ = Com.set_text(method(link, 7), link, wide("A small, fast file explorer"))
+    if Com.query(method(link, 0), link, IID_LINK_FILE, mut saved) < 0 { return }
+    let _ = Com.save_link(method(saved, 6), saved, wide(file), 1)
+    release(saved)
+}
+
+/// Whether a shortcut is there and opens this program.
+fn links_to(file: str, exe: str) -> bool needs { Win, Shell, Com, std.Unsafe } {
+    if path_attributes(file).is_none() { return false }
+    let link: u64 = 0
+    let saved: u64 = 0
+    if Shell.co_create_instance(CLSID_LINK, 0, 1, IID_LINK, mut link) < 0 { return false }
+    defer release(link)
+    if Com.query(method(link, 0), link, IID_LINK_FILE, mut saved) < 0 { return false }
+    defer release(saved)
+    if Com.open_link(method(saved, 5), saved, wide(file), 0) < 0 { return false }
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    let _ = Com.link_path(method(link, 3), link, mut buf, 1024, 0, 0)
+    std.text.eq_ignore_ascii_case(from_wide(buf), exe)
+}
+
+/// Someone else's shortcut with the same name stays.
+fn drop_link(file: str, exe: str) needs { Win, Shell, Com, std.Unsafe, std.sys.Fs } {
+    if links_to(file, exe) { let _ = try std.sys.Fs.remove(file) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The registry, this person's part of it
+// ---------------------------------------------------------------------------------------------
+
+fn reg_text(key: str, name: str) -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    let n: u32 = 2048
+    // RRF_RT_REG_SZ
+    if Win.reg_get_text(HKCU, wide(key), wide(name), 2, 0, mut buf, mut n) != 0 { "" } else { from_wide(buf) }
+}
+
+fn reg_set(key: str, name: str, value: str) needs { Win } {
+    let units = wide(value)
+    let _ = Win.reg_set_text(HKCU, wide(key), wide(name), 1, units, (units.len() * 2).to_u32())
+}
+
+fn reg_set_number(key: str, name: str, value: u32) needs { Win } {
+    let v = value
+    let _ = Win.reg_set_number(HKCU, wide(key), wide(name), 4, mut v, 4)
+}

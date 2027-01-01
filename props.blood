@@ -345,6 +345,12 @@ fn Props.has(p: Props, part: Part) -> bool { p.facts.looked && (p.facts.all & at
 
 /// Shows the properties of what's selected, or of the folder when nothing is.
 fn show_properties(h: u64) needs { Win, Gfx, Threads, std.Unsafe, std.sys.Fs } {
+    if ui_of(h).phone {
+        // Only Windows knows more about these than the list shows.
+        let (paths, _) = selected_paths(h)
+        if paths.len() > 0 { start_job(h, Job { verb: "properties", arg: "|${current_path(h)}", paths: move paths }) }
+        return
+    }
     let rows = selected_rows(h)
     let p = Props { main: h }
     let here = near_folder(current_path(h))

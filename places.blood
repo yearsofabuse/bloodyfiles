@@ -34,6 +34,10 @@ pub fn load_places(pins: Vec<str>, prefs: Prefs) -> Vec<Place> needs { Win, std.
         for i in 0..26u32 {
             if (mask & (1u32 << i)) != 0 { out.push(drive_place(i, prefs)) }
         }
+        for p in phones() {
+            let path = phone_path(p.id, p.name)
+            out.push(Place { kind: .Phone, label: plain_path(path), path, glyph: 0xE8EA, detail: if p.charging { "Charging" } else { "" }, used: 0 })
+        }
     }
     if prefs.on(P_CLOUD) {
         if known_folder(ONEDRIVE_FOLDER) is .Some(path) {

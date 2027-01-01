@@ -84,6 +84,9 @@ pub struct Ui {
     found: bool = false
     /// Or the Recycle Bin.
     bin: bool = false
+    /// Or a folder on a phone, or the phone itself.
+    phone: bool = false
+    phone_top: bool = false
     /// What Windows is told the second and third columns are called: `column_title`s.
     titles: [std.ffi.MutPtr<u16>; 5] = [std.ffi.MutPtr.null<u16>(); 5]
     prefs: Prefs = Prefs {}
@@ -106,7 +109,7 @@ pub struct Tab {
 }
 
 @derive(Copy, Eq)
-pub enum PlaceKind { Home, Folder, Pin, Drive, Cloud }
+pub enum PlaceKind { Home, Folder, Pin, Drive, Phone, Cloud }
 
 pub struct Place {
     kind: PlaceKind
@@ -124,7 +127,7 @@ fn section_of(k: PlaceKind) -> u64 {
     match k {
         .Home => 0
         .Folder | .Pin => 1
-        .Drive => 2
+        .Drive | .Phone => 2
         .Cloud => 3
     }
 }
@@ -187,6 +190,8 @@ pub struct App {
     /// Names to select when the next read arrives.
     select_next: Vec<str>
     rename_next: bool
+    /// A phone takes a moment to make something, so its name is waited for until this tick.
+    select_until: u64
     /// Whether the rename box was asked for. With one click to open, Windows would show it too often.
     may_rename: bool
     /// The full path of the file being renamed.
@@ -578,7 +583,7 @@ fn App.paint_tabs(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, s
         let shows_close = (w > ui.px(80) || (active && w > ui.px(56))) && (closes == 0 || (closes == 1 && active))
         let label = Rect { left: r.left + ui.px(12), right: if shows_close { close.left - ui.px(2) } else { r.right - ui.px(8) }, ..r }
         if w > ui.px(110) {
-            v.glyph(ui.glyphs, if here == PAGE { 0xE713 } else if here == BIN { 0xE74D } else if is_search(here) { 0xE721 } else { 0xE8B7 }, Rect { right: label.left + ui.px(18), ..label }, if active { s.icon } else { s.dim })
+            v.glyph(ui.glyphs, if here == PAGE { 0xE713 } else if here == BIN { 0xE74D } else if is_search(here) { 0xE721 } else if is_phone(here) { 0xE8EA } else { 0xE8B7 }, Rect { right: label.left + ui.px(18), ..label }, if active { s.icon } else { s.dim })
             label.left += ui.px(25)
         }
         v.text(ui.font, tab_title(here), label, if active { s.text } else { s.dim }, 0)
@@ -698,7 +703,7 @@ fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx,
         new = Rect { left, right: left + text_width(v.dc, ui.font, "Empty") + ui.px(48), ..row }
         a.tool(v, new, CMD_EMPTY, 0xEA99, "Empty", a.listing.entries.len() > 0, false, s)
     } else {
-        a.tool(v, new, CMD_NEW, 0xE710, "New", true, false, s)
+        a.tool(v, new, CMD_NEW, 0xE710, "New", !ui.phone_top, false, s)
     }
     let x = new.right + ui.px(6)
     v.fill(Rect { left: x, top: row.top + ui.px(6), right: x + 1, bottom: row.bottom - ui.px(6) }, s.line)
@@ -706,10 +711,10 @@ fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx,
     let any = a.selected > 0
     let buttons: Vec<(i32, u16, bool)> = [
         (CMD_CUT, 0xE8C6, any), (CMD_COPY, 0xE8C8, any), (CMD_PASTE, 0xE77F, a.can_paste), (CMD_RENAME, 0xE8AC, a.selected == 1)
-        (CMD_DELETE, 0xE74D, any), (CMD_PROPERTIES, 0xE946, any || !ui.has_folders()), (CMD_MENU, 0xE712, true)
+        (CMD_DELETE, 0xE74D, any), (CMD_PROPERTIES, 0xE946, any || !(ui.has_folders() || ui.phone)), (CMD_MENU, 0xE712, true)
     ]
     for b in buttons {
-        if ui.bin && !works_in_bin(b.0) { continue }
+        if (ui.bin && !works_in_bin(b.0)) || (ui.phone && !works_on_phone(b.0, ui.phone_top)) { continue }
         let r = Rect { left: x, right: x + ui.px(34), ..row }
         a.tool(v, r, b.0, b.1, "", b.2, false, s)
         x += ui.px(36)
@@ -893,7 +898,9 @@ fn App.paint_status(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, st
     } else if a.loading && a.listing.path != a.tabs[a.current].path {
         "Opening…"
     } else if a.listing.error != 0 {
-        error_text(a.listing.error)
+        if ui.phone { "Not available" } else { error_text(a.listing.error) }
+    } else if a.loading && ui.phone && a.results_id == a.read_id {
+        "Reading… ${plural(a.listing.entries.len(), "item", "items")} so far"
     } else {
         let shown = a.listing.order.len()
         if clean_path(a.query).is_some() { "Press Enter to go there" } else if a.query.trim().is_empty() { "${plural(shown, "item", "items")}${a.bin_size()}" } else { "${plural(shown, "match", "matches")} for “${a.query}”" }

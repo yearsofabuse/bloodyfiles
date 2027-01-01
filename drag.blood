@@ -77,7 +77,12 @@ struct DropTable {
 fn drag_out(h: u64) needs { Win, Shell, Com, Threads, std.Unsafe } {
     let (paths, _) = selected_paths(h)
     // In the Recycle Bin files go by other names, which they'd keep.
-    if paths.len() == 0 || ui_of(h).bin { return }
+    let ui = ui_of(h)
+    if paths.len() == 0 || ui.bin || ui.phone_top { return }
+    if ui.phone {
+        drag_from_phone(h, paths)
+        return
+    }
     // Files from many folders, as a search finds, are given by their place under the desktop, which
     // everything is under. Windows writes that one as an empty list.
     let together = same_parent(paths)
@@ -107,6 +112,16 @@ fn drag_out(h: u64) needs { Win, Shell, Com, Threads, std.Unsafe } {
     for id in whole { Win.co_task_mem_free(id) }
     Win.co_task_mem_free(folder)
     refresh_unwatched(h)
+}
+
+/// Files on a phone have no path that other programs know, so these can only be dropped in here.
+fn drag_from_phone(h: u64, paths: Vec<str>) needs { Win, Shell, Com, Threads, std.Unsafe } {
+    let data: u64 = 0
+    if Shell.create_data(0, 0, [0], 0, IID_DATA_OBJECT, mut data) < 0 { return }
+    defer release(data)
+    if !add_phone_files(data, paths) { return }
+    let effect: u32 = 0
+    let _ = Shell.do_drag(0, data, 0, DROP_COPY, mut effect)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -218,8 +233,9 @@ pub fn drop_commit(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> i32
             return 0
         }
         // Holding Ctrl or Shift has already answered.
-        let ask = pref(h, P_DRAG) == 3 && (keys & 0xC) == 0
-        if (drag.right_button || ask) && dest != BIN {
+        let phone = is_phone(dest) || (drag.paths.len() > 0 && is_phone(drag.paths[0]))
+        let ask = pref(h, P_DRAG) == 3 && (keys & 0xC) == 0 && !phone
+        if (drag.right_button || ask) && dest != BIN && !phone {
             e = match show_menu(h, [(1, "&Copy here"), (2, "&Move here"), (0, ""), (3, "Cancel")], [], .None) {
                 1 => DROP_COPY
                 2 => DROP_MOVE
@@ -321,7 +337,7 @@ fn drag_over(h: u64, keys: u32, at: u64, allowed: u32) -> u32 needs { Win, Shell
     }
     let dest = a.drop_path(drop)
     let effect = if a.drag.other {
-        if dest.is_empty() || dest == BIN { 0 } else { allowed & DROP_COPY }
+        if dest.is_empty() || dest == BIN || is_phone(dest) { 0 } else { allowed & DROP_COPY }
     } else {
         drop_effect(a.drag.paths, dest, keys, allowed, ui.prefs.get(P_DRAG))
     }
@@ -377,14 +393,14 @@ fn row_of_drop(d: Drop) -> i64 {
 /// copies, Shift moves, and otherwise files move within a drive and are copied between drives.
 /// `rule` is a `P_DRAG` value: 1 always moves and 2 always copies.
 pub fn drop_effect(paths: Vec<str>, dest: str, keys: u32, allowed: u32, rule: i32) -> u32 {
-    if paths.len() == 0 || dest.is_empty() { return 0 }
+    if paths.len() == 0 || dest.is_empty() || into_itself(paths, dest) { return 0 }
+    if is_phone(paths[0]) || is_phone(dest) {
+        // Only ever copied, and only into a folder.
+        if dest == BIN || same_text(parent_path(paths[0]) ?? "", dest) || (is_phone(dest) && !phone_takes_files(dest)) { return 0 }
+        return allowed & DROP_COPY
+    }
     if dest == BIN { return allowed & DROP_MOVE }
     let to = std.text.ascii_lower_str(dest)
-    for p in paths {
-        // A folder can't go inside itself.
-        let from = std.text.ascii_lower_str(p)
-        if to == from || to.starts_with("$from\\") { return 0 }
-    }
     let first = std.text.ascii_lower_str(paths[0])
     let same_folder = (parent_path(first) ?? "") == to
     let same_drive = sub(first, 0, root_len(first)) == sub(to, 0, root_len(to))
@@ -394,10 +410,27 @@ pub fn drop_effect(paths: Vec<str>, dest: str, keys: u32, allowed: u32, rule: i3
     if (wish & allowed) != 0 { wish } else if wish == DROP_MOVE { allowed & DROP_COPY } else { 0 }
 }
 
-/// The files in a data object, as Windows' `CF_HDROP` list.
+/// Whether one of these is the folder they'd go to, or holds it. A copy of that would never end.
+pub fn into_itself(paths: Vec<str>, dest: str) -> bool {
+    let to = std.text.ascii_lower_str(dest)
+    for p in paths {
+        let from = std.text.ascii_lower_str(p)
+        if to == from || to.starts_with("$from\\") { return true }
+    }
+    false
+}
+
+fn same_text(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// The files in a data object, as Windows' `CF_HDROP` list, or our own list for phones.
 fn dragged_paths(data: u64) -> Vec<str> needs { Win, Shell, Com, std.Unsafe } {
     let out: Vec<str> = []
     let medium = StgMedium {}
+    if Com.get_data(method(data, 3), data, FormatEtc { format: phone_format().to_u16() }, mut medium) >= 0 {
+        out = phone_files_in(medium.data)
+        Shell.release_medium(mut medium)
+        return out
+    }
     if Com.get_data(method(data, 3), data, FormatEtc { format: 15 }, mut medium) < 0 { return out }
     out = files_in(medium.data)
     Shell.release_medium(mut medium)

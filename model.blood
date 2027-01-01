@@ -467,7 +467,7 @@ pub fn join_path(dir: str, name: str) -> str {
     if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
 }
 
-/// The length of the part `Up` can't leave: `C:\`, or `\\server\share`.
+/// The length of the part `Up` can't leave: `C:\`, `\\server\share`, or a phone.
 pub fn root_len(path: str) -> u64 {
     if path.starts_with("\\\\") {
         let server = path.find_from("\\", 2) ?? path.len()
@@ -475,6 +475,7 @@ pub fn root_len(path: str) -> u64 {
         return path.find_from("\\", server + 1) ?? path.len()
     }
     if path.len() >= 3 && path.byte(1) == ':' { return 3 }
+    if is_phone(path) { return path.find_from("\\", 7) ?? path.len() }
     path.len()
 }
 
@@ -494,7 +495,7 @@ pub fn parent_path(path: str) -> Option<str> {
 /// The last part of a path: what a tab or crumb is called.
 pub fn leaf_name(path: str) -> str {
     let root = root_len(path)
-    if path.len() <= root { return path.clone() }
+    if path.len() <= root { return plain_path(path) }
     let i = path.len()
     while i > 0 && path.byte(i - 1) != '\\' { i -= 1 }
     sub(path, i, path.len())
@@ -506,7 +507,7 @@ pub fn crumbs(path: str) -> Vec<Crumb> {
     let out: Vec<Crumb> = []
     let root = root_len(path)
     let top = sub(path, 0, root)
-    let label = if top.len() == 3 { sub(top, 0, 2) } else { top.clone() }
+    let label = if top.len() == 3 { sub(top, 0, 2) } else { plain_path(top) }
     out.push(Crumb { label, path: move top })
     let i = root
     while i < path.len() {

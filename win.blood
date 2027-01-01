@@ -267,6 +267,21 @@ pub struct ToolInfo { cb: u32 = 72, flags: u32 = 0, hwnd: u64, id: u64 = 1, area
 @derive(Copy)
 pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
 
+/// `PROPERTYKEY`, which `DEVPROPKEY` is the same as
+@repr(C)
+@derive(Copy)
+pub struct PropKey { group: Guid, id: u32 }
+
+/// `SECURITY_ATTRIBUTES`, for a handle that a helper may have.
+@repr(C)
+@derive(Copy)
+pub struct SecurityFacts { size: u32 = 24, rights: u64 = 0, inherit: i32 = 1 }
+
+/// `DEV_BROADCAST_DEVICEINTERFACE_W`
+@repr(C)
+@derive(Copy)
+pub struct DeviceFilter { size: u32 = 32, kind: u32 = 5, reserved: u32 = 0, class: Guid, name: u32 = 0 }
+
 pub shareable extern service Win {
     // Process, memory, threads
     fn get_module_handle(name: u64) -> u64 = "GetModuleHandleW"
@@ -274,6 +289,7 @@ pub shareable extern service Win {
     fn get_system_directory(buf: std.ffi.MutPtr<u16>, n: u32) -> u32 = "GetSystemDirectoryW"
     fn get_temp_path(n: u32, @ptr mut buf: [u16]) -> u32 = "GetTempPathW"
     fn get_tick_count() -> u64 = "GetTickCount64"
+    fn sleep(ms: u32) = "Sleep"
     fn get_current_process_id() -> u32 = "GetCurrentProcessId"
     fn get_last_error() -> u32 = "GetLastError"
     fn memory_info(process: u64, mut m: MemoryCounters, n: u32) -> i32 = "K32GetProcessMemoryInfo"
@@ -291,6 +307,26 @@ pub shareable extern service Win {
     fn local_free(p: u64) -> u64 = "LocalFree"
     fn create_file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
     fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file(h: u64, @ptr buf: [u8], n: u32, mut wrote: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn create_pipe(mut from: u64, mut to: u64, sec: SecurityFacts, size: u32) -> i32 = "CreatePipe"
+    fn peek_pipe(h: u64, buf: u64, n: u32, got: u64, mut ready: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn set_handle_information(h: u64, which: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn get_std_handle(which: u32) -> u64 = "GetStdHandle"
+    fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn set_job(job: u64, what: i32, @ptr limits: [u64], n: u32) -> i32 = "SetInformationJobObject"
+    fn join_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn open_process(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess"
+    fn get_process_path(process: u64, flags: u32, @ptr mut buf: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn get_window_process(h: u64, mut id: u32) -> u32 = "GetWindowThreadProcessId"
+    fn terminate_process(process: u64, code: u32) -> i32 = "TerminateProcess"
+    // Devices, from cfgmgr32. These answer 0 when all went well.
+    fn device_links_size(mut n: u32, class: Guid, device: u64, flags: u32) -> u32 = "CM_Get_Device_Interface_List_SizeW"
+    fn device_links(class: Guid, device: u64, @ptr mut out: [u16], n: u32, flags: u32) -> u32 = "CM_Get_Device_Interface_ListW"
+    fn device_link_property(@ptr link: [u16], what: PropKey, mut kind: u32, @ptr mut out: [u16], mut size: u32, flags: u32) -> u32 = "CM_Get_Device_Interface_PropertyW"
+    fn locate_device(mut node: u32, @ptr id: [u16], flags: u32) -> u32 = "CM_Locate_DevNodeW"
+    fn device_property(node: u32, what: PropKey, mut kind: u32, @ptr mut out: [u16], mut size: u32, flags: u32) -> u32 = "CM_Get_DevNode_PropertyW"
+    fn device_above(mut above: u32, node: u32, flags: u32) -> u32 = "CM_Get_Parent"
+    fn register_device_notification(h: u64, filter: DeviceFilter, flags: u32) -> u64 = "RegisterDeviceNotificationW"
     fn device_control(h: u64, code: u32, @ptr input: [u32], in_bytes: u32, @ptr mut out: [u32], out_bytes: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
     fn create_thread(sec: u64, stack: u64, start: std.ffi.CFn<fn(u64) -> u32>, param: u64, flags: u32, tid: u64) -> u64 = "CreateThread"
     fn create_process(app: u64, @ptr mut cmd: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, @ptr dir: [u16], si: StartupInfoW, mut pi: ProcessInfo) -> i32 = "CreateProcessW"
@@ -316,6 +352,7 @@ pub shareable extern service Win {
     fn lookup_account(system: u64, sid: u64, @ptr mut name: [u16], mut n: u32, @ptr mut domain: [u16], mut d: u32, mut kind: i32) -> i32 = "LookupAccountSidW"
     fn assoc_query(flags: u32, what: i32, @ptr name: [u16], extra: u64, @ptr mut out: [u16], mut n: u32) -> i32 = "AssocQueryStringW"
     fn create_directory(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW"
+    fn remove_directory(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
     fn get_logical_drives() -> u32 = "GetLogicalDrives"
     fn get_drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
     fn get_volume_information(@ptr root: [u16], @ptr mut name: [u16], n: u32, serial: u64, max: u64, flags: u64, fs: u64, fs_n: u32) -> i32 = "GetVolumeInformationW"
@@ -324,6 +361,8 @@ pub shareable extern service Win {
     fn file_time_to_system_time(ft: u64, mut st: SystemTime) -> i32 = "FileTimeToSystemTime"
     fn file_time_ref_to_system_time(mut ft: u64, mut st: SystemTime) -> i32 = "FileTimeToSystemTime"
     fn to_local_time(tz: u64, utc: SystemTime, mut local: SystemTime) -> i32 = "SystemTimeToTzSpecificLocalTime"
+    fn from_local_time(tz: u64, local: SystemTime, mut utc: SystemTime) -> i32 = "TzSpecificLocalTimeToSystemTime"
+    fn to_file_time(st: SystemTime, mut ft: u64) -> i32 = "SystemTimeToFileTime"
     fn get_date_format(locale: u64, flags: u32, st: SystemTime, fmt: u64, @ptr mut buf: [u16], n: i32, cal: u64) -> i32 = "GetDateFormatEx"
     fn get_time_format(locale: u64, flags: u32, st: SystemTime, fmt: u64, @ptr mut buf: [u16], n: i32) -> i32 = "GetTimeFormatEx"
     fn system_time_as_file_time(mut now: u64) = "GetSystemTimeAsFileTime"
@@ -333,6 +372,10 @@ pub shareable extern service Win {
 
     // Registry
     fn reg_get_dword(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, mut data: u32, mut size: u32) -> i32 = "RegGetValueW"
+    fn reg_get_text(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut size: u32) -> i32 = "RegGetValueW"
+    fn reg_set_text(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_set_number(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, mut data: u32, size: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_delete_tree(root: u64, @ptr key: [u16]) -> i32 = "RegDeleteTreeW"
 
     // Windows and messages
     fn load_cursor(inst: u64, id: u64) -> u64 = "LoadCursorW"
@@ -350,6 +393,7 @@ pub shareable extern service Win {
     fn show_window(h: u64, cmd: i32) -> i32 = "ShowWindow"
     fn is_window_visible(h: u64) -> i32 = "IsWindowVisible"
     fn get_message(mut m: Msg, h: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn wait_for_messages(n: u32, handles: u64, all: i32, ms: u32, kinds: u32) -> u32 = "MsgWaitForMultipleObjects"
     fn peek_message(mut m: Msg, h: u64, lo: u32, hi: u32, flags: u32) -> i32 = "PeekMessageW"
     fn translate_message(m: Msg) -> i32 = "TranslateMessage"
     fn dispatch_message(m: Msg) -> i64 = "DispatchMessageW"
@@ -613,12 +657,24 @@ pub fn known_folder(id: Guid) -> Option<str> needs { Win, std.Unsafe } {
     if s.is_empty() { .None } else { .Some(move s) }
 }
 
+/// HKEY_CURRENT_USER
+pub const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+
 pub fn reg_dword(key: str, name: str, fallback: u32) -> u32 needs { Win } {
     let v: u32 = 0
     let n: u32 = 4
-    // HKEY_CURRENT_USER, RRF_RT_REG_DWORD
-    let hr = Win.reg_get_dword(0xFFFF_FFFF_8000_0001, wide(key), wide(name), 0x10, 0, mut v, mut n)
+    // RRF_RT_REG_DWORD
+    let hr = Win.reg_get_dword(HKCU, wide(key), wide(name), 0x10, 0, mut v, mut n)
     if hr == 0 { v } else { fallback }
+}
+
+/// Opens the clipboard. Another program can have it open for a moment, above all right after a copy.
+pub fn open_clipboard_soon(owner: u64) -> bool needs { Win } {
+    for _ in 0..10u32 {
+        if Win.open_clipboard(owner) != 0 { return true }
+        Win.sleep(15)
+    }
+    false
 }
 
 pub fn exe_path() -> str needs { Win } {

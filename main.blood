@@ -1,5 +1,6 @@
 /// `bloodyfiles.exe [FOLDER]` opens a window. `bloodyfiles.exe --job FILE WINDOW` runs one shell
-/// job in a helper process, then tells the window.
+/// job in a helper process, then tells the window. `bloodyfiles.exe --phone PATH` lists a phone's folder.
+/// `--install` and `--uninstall` do that, and with `--quiet` they ask nothing.
 namespace bloodyfiles
 
 pub fn main() -> u8 {
@@ -14,9 +15,16 @@ pub fn main() -> u8 {
             let code = run_job(job, prefs.get(P_TERMINAL))
             let window = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
             // A preview or a picked folder changes no files, so there's nothing to refresh.
-            if window != 0 && job.verb != "thumb" && job.verb != "pick" { let _ = Win.post_message(window, WM_JOB_DONE, 0, 0) }
+            if window != 0 && job.verb != "thumb" && job.verb != "pick" && job.verb != "share" { let _ = Win.post_message(window, WM_JOB_DONE, 0, 0) }
             return code
         }
+        if args.len() >= 2 && args[0] == "--phone" {
+            send_phone_folder(args[1])
+            return 0
+        }
+        let quiet = args.contains("--quiet")
+        if args.contains("--uninstall") { return run_setup(true, quiet) }
+        if args.contains("--install") || (is_setup_name(exe_path()) && (args.len() == 0 || quiet)) { return run_setup(false, quiet) }
         let asked = if args.len() > 0 { clean_path(args[0]) ?? "" } else { "" }
         run_window(if !asked.is_empty() && is_folder(asked) { asked } else { "" })
     }

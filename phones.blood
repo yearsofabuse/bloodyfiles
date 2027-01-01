@@ -1,0 +1,814 @@
+/// Phones, tablets and cameras on a USB cable. They have no drive letter: Windows' shell talks to them,
+/// slowly, through a driver that can hang or vanish halfway. So the helper process does all of that. The
+/// window only asks Windows which devices there are, and reads what the helper writes to a pipe.
+///
+/// A phone's folder has a path of its own, `|phone|ID|Pixel 8\Internal storage\DCIM`. The ID says which
+/// USB device it is. It's different when the same phone comes back in another USB mode, and then the
+/// name finds it.
+namespace bloodyfiles
+
+pub fn is_phone(path: str) -> bool { path.starts_with("|phone|") }
+
+pub fn phone_path(id: str, name: str) -> str { "|phone|$id|${name.replace("|", " ").replace("\\", " ")}" }
+
+/// A path as people see it. For a phone that's `Pixel 8\Internal storage\DCIM`.
+pub fn plain_path(path: str) -> str {
+    if !is_phone(path) { return path.clone() }
+    let at = path.find_from("|", 7) ?? return path.clone()
+    sub(path, at + 1, path.len())
+}
+
+pub fn phone_id(path: str) -> str { sub(path, 7, path.find_from("|", 7) ?? path.len()) }
+
+/// The names in a phone's path: its own, then the folders'.
+pub fn phone_steps(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in plain_path(path).split("\\") { if !s.is_empty() { out.push(s.clone()) } }
+    out
+}
+
+/// The phone a path is on.
+pub fn phone_root(path: str) -> str { sub(path, 0, root_len(path)) }
+
+/// Whether files can be put here. The top of a phone only holds its storages.
+pub fn phone_takes_files(path: str) -> bool { is_phone(path) && path.len() > root_len(path) }
+
+/// What to say when a phone's folder can't be shown. `code` is a Win32 error, or `LOCKED` or `CHARGING`.
+pub fn phone_problem(code: u32, path: str) -> str {
+    let steps = phone_steps(path)
+    let name = if steps.len() > 0 { steps[0].clone() } else { "The phone" }
+    let apple = phone_id(path).contains("vid_05ac")
+    match code {
+        1167 => "$name isn't connected. Plug it in, and its files show up here."
+        CHARGING => "$name is only charging. Open the USB notification on it, and pick “File transfer”."
+        LOCKED => if apple { "Unlock $name, and tap Allow or Trust if it asks." } else { "Unlock $name, and pick “File transfer” in its USB notification." }
+        2 | 3 => "This folder isn't on $name any more."
+        _ => "Windows couldn't read $name (error $code). Unplug it, and plug it in again."
+    }
+}
+
+/// Connected, but it doesn't show its files yet.
+pub const LOCKED: u32 = 0x1_0001
+/// It only answers to developer tools, which is what phones with USB debugging do while charging.
+pub const CHARGING: u32 = 0x1_0002
+
+// ---------------------------------------------------------------------------------------------
+// Which ones there are
+// ---------------------------------------------------------------------------------------------
+
+/// Windows' own name for portable devices, `GUID_DEVINTERFACE_WPD`, and the one Android's debugging
+/// tools use.
+const PORTABLE: Guid = Guid { a: 0x6AC27878, b: 0xA6FA, c: 0x4155, d: [0xBA, 0x85, 0xF9, 0x8F, 0x49, 0x1D, 0x4F, 0x33] }
+const DEBUGGING: Guid = Guid { a: 0xF72FE0D4, b: 0xCBCB, c: 0x407D, d: [0x88, 0x14, 0x9E, 0xD6, 0x73, 0xD0, 0xDD, 0x6B] }
+
+const INSTANCE_ID: PropKey = PropKey { group: Guid { a: 0x78C34FC8, b: 0x104A, c: 0x4ACA, d: [0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57] }, id: 256 }
+const FRIENDLY_NAME: PropKey = PropKey { group: Guid { a: 0xA45C254E, b: 0xDF1C, c: 0x4EFD, d: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0] }, id: 14 }
+/// What the device calls itself.
+const OWN_NAME: PropKey = PropKey { group: Guid { a: 0x540B947E, b: 0x8B40, c: 0x45BC, d: [0xA8, 0xA2, 0x6A, 0x0B, 0x89, 0x4C, 0xBD, 0xA2] }, id: 4 }
+
+/// USB drives are portable devices to Windows too. They have a letter, so they're left out. Turning this
+/// on shows them as if they were phones, to try things without one.
+const DRIVES_AS_PHONES: bool = false
+
+pub struct Phone { id: str, name: str, charging: bool }
+
+/// The phones connected right now. Only asks Windows' list of devices, never the phones.
+pub fn phones() -> Vec<Phone> needs { Win } {
+    let out: Vec<Phone> = []
+    let seen: Vec<u32> = []
+    for link in links_of(PORTABLE) {
+        let id = link_id(link)
+        if id.contains("#wpdbusenum#") && !DRIVES_AS_PHONES { continue }
+        let node = device_of(link) ?? continue
+        seen.push(usb_device(node, id))
+        let name = device_text(node, FRIENDLY_NAME)
+        if name.is_empty() { name = device_text(node, OWN_NAME) }
+        out.push(Phone { id, name: if name.is_empty() { "Phone" } else { move name }, charging: false })
+    }
+    for link in links_of(DEBUGGING) {
+        let id = link_id(link)
+        let node = device_of(link) ?? continue
+        let whole = usb_device(node, id)
+        // The same phone, which shows its files as well.
+        if seen.contains(whole) { continue }
+        seen.push(whole)
+        let name = device_text(whole, OWN_NAME)
+        out.push(Phone { id, name: if name.is_empty() { "Android phone" } else { move name }, charging: true })
+    }
+    out
+}
+
+/// The connected phone a path is on: the same device, or else one with the same name.
+fn find_phone(path: str) -> Option<Phone> needs { Win } {
+    let id = phone_id(path)
+    let steps = phone_steps(path)
+    if steps.len() == 0 { return .None }
+    let alike = Option<Phone>.None
+    for p in phones() {
+        if p.id == id { return .Some(Phone { id: p.id.clone(), name: p.name.clone(), charging: p.charging }) }
+        let same = phone_steps(phone_path("", p.name))
+        if same.len() > 0 && same[0] == steps[0] && (!p.charging || alike.is_none()) { alike = .Some(Phone { id: p.id.clone(), name: p.name.clone(), charging: p.charging }) }
+    }
+    alike
+}
+
+/// `\\?\usb#vid_18d1&pid_4ee1#serial#{class}` without its ends.
+pub fn link_id(link: str) -> str {
+    let low = std.text.ascii_lower_str(link)
+    let from: u64 = if low.starts_with("\\\\?\\") { 4 } else { 0 }
+    let to = low.find("#{6ac27878-") ?? low.find("#{f72fe0d4-") ?? low.len()
+    sub(low, from, to)
+}
+
+fn links_of(class: Guid) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let n: u32 = 0
+    // Only those that are there now.
+    if Win.device_links_size(mut n, class, 0, 0) != 0 || n < 2 { return out }
+    let all: Vec<u16> = Vec.filled(n.to_u64(), 0)
+    if Win.device_links(class, 0, mut all, n, 0) != 0 { return out }
+    let one: Vec<u16> = []
+    for u in all {
+        if u != 0 {
+            one.push(u)
+        } else if one.len() > 0 {
+            out.push(std.utf16.utf16_to_utf8_lossy(one))
+            one.clear()
+        }
+    }
+    out
+}
+
+fn device_of(link: str) -> Option<u32> needs { Win } {
+    let id: Vec<u16> = Vec.filled(400, 0)
+    let kind: u32 = 0
+    let size: u32 = 800
+    if Win.device_link_property(wide(link), INSTANCE_ID, mut kind, mut id, mut size, 0) != 0 { return .None }
+    let node: u32 = 0
+    if Win.locate_device(mut node, id, 0) != 0 { return .None }
+    .Some(node)
+}
+
+/// A phone in two modes at once is one USB device with a part for each.
+fn usb_device(node: u32, id: str) -> u32 needs { Win } {
+    let above: u32 = 0
+    if id.contains("&mi_") && Win.device_above(mut above, node, 0) == 0 { above } else { node }
+}
+
+fn device_text(node: u32, what: PropKey) -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(256, 0)
+    let kind: u32 = 0
+    let size: u32 = 510
+    if Win.device_property(node, what, mut kind, mut buf, mut size, 0) != 0 { return "" }
+    from_wide(buf).trim().clone()
+}
+
+/// Has Windows tell the window when a phone is plugged in or pulled out. Drives it tells anyway.
+pub fn watch_phones(h: u64) needs { Win } {
+    for class in [PORTABLE, DEBUGGING] { let _ = Win.register_device_notification(h, DeviceFilter { class }, 0) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// In the helper: reading a folder
+// ---------------------------------------------------------------------------------------------
+
+/// Windows' portable devices: `PortableDeviceFTM`, its list of properties, and the values it fills in.
+const CLSID_DEVICE: Guid = Guid { a: 0xF7C0039A, b: 0x4762, c: 0x488A, d: [0xB4, 0xB3, 0x76, 0x0E, 0xF9, 0xA1, 0xBA, 0x9B] }
+const IID_DEVICE: Guid = Guid { a: 0x625E2DF8, b: 0x6392, c: 0x4CF0, d: [0x9A, 0xD1, 0x3C, 0xFA, 0x5F, 0x17, 0x77, 0x5C] }
+const CLSID_DEVICE_KEYS: Guid = Guid { a: 0xDE2D022D, b: 0x2480, c: 0x43BE, d: [0x97, 0xF0, 0xD1, 0xFA, 0x2C, 0xF9, 0x8F, 0x4F] }
+const IID_DEVICE_KEYS: Guid = Guid { a: 0xDADA2357, b: 0xE0AD, c: 0x492E, d: [0x98, 0xDB, 0xDD, 0x61, 0xC5, 0x3B, 0xA3, 0x53] }
+const CLSID_DEVICE_VALUES: Guid = Guid { a: 0x0C15D503, b: 0xD017, c: 0x47CE, d: [0x90, 0x16, 0x7B, 0x3F, 0x97, 0x87, 0x21, 0xCC] }
+const IID_DEVICE_VALUES: Guid = Guid { a: 0x6848F6F2, b: 0x3155, c: 0x4F86, d: [0xB6, 0xF5, 0x26, 0x3E, 0xEE, 0xAB, 0x31, 0x43] }
+
+/// What a phone says about each thing on it.
+const OBJECT_FACTS: Guid = Guid { a: 0xEF6B490D, b: 0x5CD8, c: 0x437A, d: [0xAF, 0xFC, 0xDA, 0x8B, 0x60, 0xEE, 0x4A, 0x3C] }
+const ITS_NAME: u32 = 4
+const ITS_KIND: u32 = 7
+const IS_HIDDEN: u32 = 9
+const ITS_SIZE: u32 = 11
+const ITS_FILE_NAME: u32 = 12
+const ITS_TIME: u32 = 19
+/// Of `ITS_KIND`, for a folder and for a storage.
+const KIND_FOLDER: u32 = 0x27E2_E392
+const KIND_STORAGE: u32 = 0x99ED_0160
+
+/// A phone that's been opened: what it holds, what it knows about that, and which facts to ask for.
+struct Device { content: u64, facts: u64, all: u64, names: u64 }
+
+struct Thing { name: str, attrs: u32, size: u64, time: u64 }
+
+/// Every file is sent as six words, its size and time in halves, and then its name. A last one with
+/// `END` for the length of its name has the error for its attributes.
+const END: u32 = 0xFFFF_FFFF
+const RECORD: u64 = 24
+
+/// `bloodyfiles.exe --phone PATH`
+pub fn send_phone_folder(path: str) needs { Win, Shell, Com, std.Unsafe } {
+    let _ = Shell.ole_initialize(0)
+    // STD_OUTPUT_HANDLE
+    let out = Win.get_std_handle(0xFFFF_FFF5)
+    let bytes: Vec<u8> = []
+    let sent = Win.get_tick_count()
+    let error: u32 = 0
+    let top = path.len() <= root_len(path)
+    match open_device(path) {
+        .Err(e) => { error = e }
+        .Ok(d) => match device_folder(d, path) {
+            .Err(e) => { error = e }
+            .Ok(at) => {
+                let list: u64 = 0
+                let hr = Com.things_in(method(d.content, 3), d.content, 0, wide(at), 0, mut list)
+                let n: u64 = 0
+                while hr >= 0 {
+                    let ids: Vec<str> = []
+                    hr = next_things(list, mut ids)
+                    if ids.len() == 0 { break }
+                    for id in ids {
+                        let .Some(thing) = about(d.facts, d.all, id) else { continue }
+                        add_record(mut bytes, thing)
+                        n += 1
+                        let now = Win.get_tick_count()
+                        if bytes.len() > 60_000 || now - sent > 150 {
+                            // Nobody is listening any more.
+                            if !write_all(out, bytes) { return }
+                            bytes.clear()
+                            sent = now
+                        }
+                    }
+                }
+                if hr < 0 && n == 0 { error = if top { LOCKED } else { win32_of(hr) } }
+                // A phone that's locked or only charging has no storages.
+                if top && n == 0 && error == 0 { error = LOCKED }
+            }
+        }
+    }
+    for w in [error, END, 0, 0, 0, 0] { push_word(mut bytes, w) }
+    let _ = write_all(out, bytes)
+    Shell.ole_uninitialize()
+}
+
+/// Opens the phone itself. Windows' folder of it would do as well, but that asks a phone for everything it
+/// knows about every file: listing 3,000 took two minutes, and this way half a second.
+fn open_device(path: str) -> Result<Device, u32> needs { Win, Shell, Com, std.Unsafe } {
+    let .Some(phone) = find_phone(path) else { return .Err(1167) }
+    if phone.charging { return .Err(CHARGING) }
+    let device: u64 = 0
+    let values: u64 = 0
+    if Shell.co_create_instance(CLSID_DEVICE, 0, 23, IID_DEVICE, mut device) < 0 { return .Err(31) }
+    if Shell.co_create_instance(CLSID_DEVICE_VALUES, 0, 23, IID_DEVICE_VALUES, mut values) < 0 { return .Err(31) }
+    if Com.open_device(method(device, 3), device, wide(device_link(phone.id)), values) < 0 { return .Err(LOCKED) }
+    let content: u64 = 0
+    let facts: u64 = 0
+    if Com.part_of(method(device, 5), device, mut content) < 0 || Com.part_of(method(content, 4), content, mut facts) < 0 { return .Err(LOCKED) }
+    .Ok(Device { content, facts, all: fact_list([ITS_NAME, ITS_KIND, IS_HIDDEN, ITS_SIZE, ITS_FILE_NAME, ITS_TIME]), names: fact_list([ITS_NAME, ITS_FILE_NAME]) })
+}
+
+fn device_link(id: str) -> str { "\\\\?\\$id#{6ac27878-a6fa-4155-ba85-f98f491d4f33}" }
+
+fn fact_list(which: Vec<u32>) -> u64 needs { Shell, Com, std.Unsafe } {
+    let keys: u64 = 0
+    if Shell.co_create_instance(CLSID_DEVICE_KEYS, 0, 23, IID_DEVICE_KEYS, mut keys) < 0 { return 0 }
+    for id in which { let _ = Com.add_key(method(keys, 5), keys, PropKey { group: OBJECT_FACTS, id }) }
+    keys
+}
+
+/// The phone's own id for a folder, found one name at a time.
+fn device_folder(d: Device, path: str) -> Result<str, u32> needs { Win, Com, std.Unsafe } {
+    let at = "DEVICE"
+    let steps = phone_steps(path)
+    for i in 1..steps.len() {
+        let list: u64 = 0
+        let hr = Com.things_in(method(d.content, 3), d.content, 0, wide(at), 0, mut list)
+        let found = ""
+        let n: u64 = 0
+        while hr >= 0 && found.is_empty() {
+            let ids: Vec<str> = []
+            hr = next_things(list, mut ids)
+            if ids.len() == 0 { break }
+            n += ids.len()
+            for id in ids {
+                if (about(d.facts, d.names, id) ?? continue).name == steps[i] {
+                    found = id.clone()
+                    break
+                }
+            }
+        }
+        if list != 0 { release(list) }
+        // With no storages at all, the phone has been locked since.
+        if found.is_empty() { return .Err(if i == 1 && n == 0 { LOCKED } else if hr < 0 { win32_of(hr) } else { 3 }) }
+        at = move found
+    }
+    .Ok(at)
+}
+
+/// The ids of the next few things in a folder. None at the end.
+fn next_things(list: u64, mut ids: Vec<str>) -> i32 needs { Win, Com, std.Unsafe } {
+    let texts: Vec<u64> = Vec.filled(32, 0)
+    let got: u32 = 0
+    let hr = Com.next_things(method(list, 3), list, 32, mut texts, mut got)
+    for i in 0..got.to_u64() {
+        ids.push(read_wide_at(texts[i]))
+        Win.co_task_mem_free(texts[i])
+    }
+    hr
+}
+
+fn about(facts: u64, keys: u64, id: str) -> Option<Thing> needs { Win, Com, std.Unsafe } {
+    let v: u64 = 0
+    if Com.facts_of(method(facts, 5), facts, wide(id), keys, mut v) < 0 || v == 0 { return .None }
+    defer release(v)
+    // A file's name with its extension, which storages don't have.
+    let name = text_fact(v, ITS_FILE_NAME)
+    if name.is_empty() { name = text_fact(v, ITS_NAME) }
+    if name.is_empty() { return .None }
+    let kind = Guid { a: 0, b: 0, c: 0, d: [0, 0, 0, 0, 0, 0, 0, 0] }
+    let _ = Com.guid_fact(method(v, 28), v, PropKey { group: OBJECT_FACTS, id: ITS_KIND }, mut kind)
+    let dir = kind.a == KIND_FOLDER || kind.a == KIND_STORAGE
+    let hidden: i32 = 0
+    let _ = Com.yes_fact(method(v, 24), v, PropKey { group: OBJECT_FACTS, id: IS_HIDDEN }, mut hidden)
+    let size: u64 = 0
+    if !dir { let _ = Com.number_fact(method(v, 14), v, PropKey { group: OBJECT_FACTS, id: ITS_SIZE }, mut size) }
+    let time = Variant {}
+    let _ = Com.any_fact(method(v, 6), v, PropKey { group: OBJECT_FACTS, id: ITS_TIME }, mut time)
+    .Some(Thing {
+        name, size
+        attrs: (if dir { ATTR_DIR } else { 0 }) | (if hidden != 0 { ATTR_HIDDEN } else { 0 })
+        // VT_DATE, in the phone's own time
+        time: if time.kind == 7 { utc_ticks(ticks_of_days(std.f64.from_bits(time.value))) } else { 0 }
+    })
+}
+
+fn text_fact(v: u64, id: u32) -> str needs { Win, Com, std.Unsafe } {
+    let text: u64 = 0
+    if Com.text_fact(method(v, 8), v, PropKey { group: OBJECT_FACTS, id }, mut text) < 0 || text == 0 { return "" }
+    let out = read_wide_at(text)
+    Win.co_task_mem_free(text)
+    out
+}
+
+/// FILETIME ticks of a time here, as ticks of universal time.
+fn utc_ticks(local: u64) -> u64 needs { Win } {
+    let here = SystemTime {}
+    let there = SystemTime {}
+    let out: u64 = 0
+    if local == 0 || Win.file_time_ref_to_system_time(mut local.clone(), mut here) == 0 { return 0 }
+    if Win.from_local_time(0, here, mut there) == 0 || Win.to_file_time(there, mut out) == 0 { return local }
+    out
+}
+
+fn add_record(mut bytes: Vec<u8>, t: Thing) {
+    let units = std.utf16.utf8_to_utf16(t.name)
+    for w in [t.attrs, units.len().to_u32(), (t.size & 0xFFFF_FFFF).to_u32(), (t.size >> 32).to_u32(), (t.time & 0xFFFF_FFFF).to_u32(), (t.time >> 32).to_u32()] { push_word(mut bytes, w) }
+    for u in units {
+        bytes.push((u & 0xFF).to_u8())
+        bytes.push((u >> 8).to_u8())
+    }
+}
+
+fn push_word(mut bytes: Vec<u8>, w: u32) {
+    for i in 0..4u32 { bytes.push(((w >> (i * 8)) & 0xFF).to_u8()) }
+}
+
+fn write_all(out: u64, bytes: Vec<u8>) -> bool needs { Win } {
+    if bytes.len() == 0 { return true }
+    let n = bytes.len().to_u32()
+    let wrote: u32 = 0
+    Win.write_file(out, bytes, n, mut wrote, 0) != 0 && wrote == n
+}
+
+/// The Win32 error inside an HRESULT, or the whole of it.
+fn win32_of(hr: i32) -> u32 {
+    let code = (hr.to_i64() & 0xFFFF_FFFF).to_u32()
+    if (code >> 16) == 0x8007 { code & 0xFFFF } else { code }
+}
+
+/// Days since the end of 1899, as OLE counts them, in FILETIME ticks.
+pub fn ticks_of_days(days: f64) -> u64 {
+    if days < 1.0 || days > 200000.0 { return 0 }
+    // From 1601, to the nearest second.
+    let seconds = ((days + 109205.0) * 86400.0 + 0.5).to_u64()
+    seconds * 10_000_000
+}
+
+// ---------------------------------------------------------------------------------------------
+// In the window: a thread that listens to the helper
+// ---------------------------------------------------------------------------------------------
+
+/// Reads a phone's folder. A new folder shows its first files while the rest are still coming.
+fn phone_in_background(move job: ListJob) needs { Win } {
+    let started = Win.get_tick_count()
+    let listing = Listing.empty()
+    listing.path = job.path.clone()
+    let from: u64 = 0
+    let to: u64 = 0
+    let helper = ProcessInfo {}
+    let begun = false
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: a helper whose phone never answers ends with this window.
+    let leash = Win.create_job(0, 0)
+    let limits: Vec<u64> = Vec.filled(18, 0)
+    limits[2] = 0x2000
+    let _ = Win.set_job(leash, 9, limits, 144)
+    if Win.create_pipe(mut from, mut to, SecurityFacts {}, 0) != 0 {
+        // Only the writing end is for the helper.
+        let _ = Win.set_handle_information(from, 1, 0)
+        let exe = exe_path()
+        let cmd = wide("\"$exe\" --phone \"${job.path}\"")
+        let si = StartupInfoW { cb: std.mem.size_of<StartupInfoW>().to_u32(), flags: 0x100, std_out: to }
+        begun = Win.create_process(0, mut cmd, 0, 0, 1, 0, 0, wide(parent_path(exe) ?? "C:\\"), si, mut helper) != 0
+        if begun { let _ = Win.join_job(leash, helper.process) }
+        let _ = Win.close_handle(to)
+    }
+    if !begun { listing.error = Win.get_last_error() }
+    let bytes: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    let shown: u64 = 0
+    let asked = started
+    let told = started
+    let wanted = true
+    let ended = !begun
+    while !ended && wanted {
+        let ready: u32 = 0
+        let open = Win.peek_pipe(from, 0, 0, 0, mut ready, 0) != 0
+        if open && ready > 0 {
+            let got: u32 = 0
+            if Win.read_file(from, mut buf, 65536, mut got, 0) == 0 { got = 0 }
+            for i in 0..got.to_u64() { bytes.push(buf[i]) }
+            ended = take_records(mut bytes, mut listing)
+        } else if !open {
+            // It stopped before the end: the phone went away, or its driver crashed (ERROR_GEN_FAILURE).
+            listing.error = if listing.entries.len() > 0 { 0 } else if find_phone(job.path).is_some() { 31 } else { 1167 }
+            ended = true
+        } else {
+            let _ = Win.wait_one(helper.process, 15)
+        }
+        let now = Win.get_tick_count()
+        if ended || now - asked < 100 { continue }
+        asked = now
+        let answer = Win.send_message(job.hwnd, WM_SEARCHING, job.id, 0)
+        wanted = answer != 0
+        let n = listing.entries.len()
+        if answer == 1 && job.fresh && n > shown && now - told >= (if shown < 1000 { 300 } else { 1500 }) {
+            let batch = std.hot.box_new_shared<FoundBatch>(FoundBatch { id: job.id, listing: listing.tail(shown), last: false })
+            if Win.post_message(job.hwnd, WM_FOUND, batch, 0) == 0 { let _ = std.hot.try_box_drop<FoundBatch>(batch) }
+            shown = n
+            told = now
+        }
+    }
+    if from != 0 { let _ = Win.close_handle(from) }
+    if wanted { let _ = send_listing(job, move listing, started, false) }
+    if begun {
+        // The phone answers one question at a time, so an old one shouldn't hold up the next.
+        if wanted { let _ = Win.wait_one(helper.process, 2000) }
+        let _ = Win.close_handle(helper.thread)
+        let _ = Win.close_handle(helper.process)
+    }
+    let _ = Win.close_handle(leash)
+}
+
+/// Moves the whole records in `bytes` to the listing. `true` after the last one.
+pub fn take_records(mut bytes: Vec<u8>, mut l: Listing) -> bool {
+    let at: u64 = 0
+    let ended = false
+    while bytes.len() - at >= RECORD {
+        let attrs = number_at(bytes, at, 4).to_u32()
+        let len = number_at(bytes, at + 4, 4)
+        if len == END.to_u64() {
+            l.error = attrs
+            ended = true
+            break
+        }
+        if bytes.len() - at < RECORD + len * 2 { break }
+        let name: Vec<u16> = []
+        for i in 0..len { name.push(number_at(bytes, at + RECORD + i * 2, 2).to_u16()) }
+        l.push(name, attrs, number_at(bytes, at + 8, 8), number_at(bytes, at + 16, 8))
+        at += RECORD + len * 2
+    }
+    let rest: Vec<u8> = []
+    for i in at..bytes.len() { rest.push(bytes[i]) }
+    bytes = move rest
+    ended
+}
+
+/// The files after the first `from`, as a listing of their own.
+pub fn Listing.tail(l: Listing, from: u64) -> Listing {
+    let out = Listing.empty()
+    out.path = l.path.clone()
+    for i in from..l.entries.len() {
+        let e = l.entries[i]
+        out.push(l.name_units(i), e.attrs, e.size, e.mtime)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// In the helper: files on a phone, for the jobs in shellops.blood
+// ---------------------------------------------------------------------------------------------
+
+const IID_SHELL_FOLDER2: Guid = Guid { a: 0x93F2F68C, b: 0x1D1B, c: 0x11D3, d: [0xA3, 0x0E, 0x00, 0xC0, 0x4F, 0x79, 0xAB, 0xD1] }
+
+/// A folder on a phone, open: its `IShellFolder2`, and its place under the desktop.
+struct PhoneFolder { folder: u64, place: u64 }
+
+/// Opens Windows' folder for one on a phone, one name at a time. Its saved place wouldn't do: phones hand
+/// out new numbers for their folders.
+fn open_phone_folder(path: str) -> Result<PhoneFolder, u32> needs { Win, Shell, Com, std.Unsafe } {
+    let .Some(phone) = find_phone(path) else { return .Err(1167) }
+    if phone.charging { return .Err(CHARGING) }
+    let link = device_link(phone.id)
+    let place: u64 = 0
+    // Windows' folder of portable devices, or else This PC.
+    let hr = Shell.parse_name(wide("shell:::{35786D3C-B075-49b9-88DD-029876E11C01}\\$link"), 0, mut place, 0, 0)
+    if hr < 0 { hr = Shell.parse_name(wide("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\$link"), 0, mut place, 0, 0) }
+    if hr < 0 { return .Err(LOCKED) }
+    let folder: u64 = 0
+    if Shell.bind_to_object(0, place, 0, IID_SHELL_FOLDER2, mut folder) < 0 { return .Err(LOCKED) }
+    let steps = phone_steps(path)
+    for i in 1..steps.len() {
+        let found = item_called(folder, steps[i])
+        if found == 0 {
+            release(folder)
+            Win.co_task_mem_free(place)
+            return .Err(3)
+        }
+        let next: u64 = 0
+        let answer = Com.bind_item(method(folder, 5), folder, found, 0, IID_SHELL_FOLDER2, mut next)
+        let longer = Shell.join_ids(place, found)
+        release(folder)
+        Win.co_task_mem_free(place)
+        Win.co_task_mem_free(found)
+        folder = next
+        place = longer
+        if answer < 0 { return .Err(win32_of(answer)) }
+    }
+    .Ok(PhoneFolder { folder, place })
+}
+
+/// The thing with this name in an open folder, as an id to be freed, or 0.
+fn item_called(folder: u64, name: str) -> u64 needs { Win, Com, std.Unsafe } {
+    let id: u64 = 0
+    if Com.find_item(method(folder, 3), folder, 0, 0, wide(name), 0, mut id, 0) < 0 { 0 } else { id }
+}
+
+/// The things with these names. Windows finds one name quickly, but each takes longer the more files there
+/// are. For a lot of names, going through the whole folder once is quicker.
+fn items_called(folder: u64, names: Vec<str>) -> Vec<u64> needs { Win, Shell, Com, std.Unsafe } {
+    let out: Vec<u64> = []
+    if names.len() <= 200 {
+        for n in names {
+            let id = item_called(folder, n)
+            if id != 0 { out.push(id) }
+        }
+        return out
+    }
+    let wanted: Set<str> = Set.new()
+    for n in names { let _ = wanted.insert(n.clone()) }
+    let list: u64 = 0
+    // Folders, files, hidden ones and Windows' own.
+    if Com.list_items(method(folder, 4), folder, 0, 0x1_00E0, mut list) != 0 { return out }
+    defer release(list)
+    while out.len() < names.len() {
+        let id: u64 = 0
+        if Com.next_item(method(list, 3), list, 1, mut id, 0) != 0 { break }
+        if wanted.contains(item_name(folder, id)) { out.push(id) } else { Win.co_task_mem_free(id) }
+    }
+    out
+}
+
+/// A file's name with its extension, even when Windows is set to hide those.
+fn item_name(folder: u64, id: u64) -> str needs { Shell, Com, std.Unsafe } {
+    let name = ShellName {}
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    // SHGDN_INFOLDER and SHGDN_FOREDITING
+    if Com.name_of(method(folder, 11), folder, id, 0x1001, mut name) < 0 || Shell.read_name(mut name, id, mut buf, 1024) < 0 { return "" }
+    from_wide(buf)
+}
+
+/// Where these files are, as places under the desktop, to be freed. Those in the same folder are looked
+/// for in one go.
+fn phone_places(paths: Vec<str>) -> Vec<u64> needs { Win, Shell, Com, std.Unsafe } {
+    let out: Vec<u64> = []
+    let left: Vec<str> = paths.clone()
+    while left.len() > 0 {
+        let dir = parent_path(left[0]) ?? ""
+        let names: Vec<str> = []
+        let rest: Vec<str> = []
+        for p in left { if (parent_path(p) ?? "") == dir { names.push(leaf_name(p)) } else { rest.push(p.clone()) } }
+        left = move rest
+        if dir.is_empty() { continue }
+        let .Ok(at) = open_phone_folder(dir) else { continue }
+        for id in items_called(at.folder, names) {
+            out.push(Shell.join_ids(at.place, id))
+            Win.co_task_mem_free(id)
+        }
+        release(at.folder)
+        Win.co_task_mem_free(at.place)
+    }
+    out
+}
+
+/// One file or folder on a phone, as whichever kind of object `iid` asks for, or 0.
+fn phone_item(path: str, iid: Guid) -> u64 needs { Win, Shell, Com, std.Unsafe } {
+    let place: u64 = 0
+    if parent_path(path).is_some() {
+        let found = phone_places([path.clone()])
+        if found.len() > 0 { place = found[0] }
+    }
+    if place == 0 { return 0 }
+    let out: u64 = 0
+    let hr = Shell.item_at(place, iid, mut out)
+    Win.co_task_mem_free(place)
+    if hr < 0 { 0 } else { out }
+}
+
+/// Windows' copy engine can't rename on a phone, so its folder is asked to, as File Explorer does.
+fn rename_on_phone(paths: Vec<str>, name: str) -> bool needs { Win, Shell, Com, std.Unsafe } {
+    let from = if paths.len() > 0 { paths[0].clone() } else { return false }
+    let .Ok(at) = open_phone_folder(parent_path(from) ?? "") else {
+        say_phone_gone(from)
+        return false
+    }
+    let id = item_called(at.folder, leaf_name(from))
+    if id == 0 {
+        say_phone_gone(from)
+        return false
+    }
+    // The same name in other capitals is this very file.
+    let taken = !std.text.eq_ignore_ascii_case(name, leaf_name(from)) && item_called(at.folder, name) != 0
+    // SHGDN_INFOLDER and SHGDN_FOREDITING: the name comes with its extension.
+    if !taken && Com.set_name(method(at.folder, 12), at.folder, 0, id, wide(name), 0x1001, 0) >= 0 { return true }
+    // Windows can call it a failure when it worked, so look.
+    if !taken && item_called(at.folder, name) != 0 { return true }
+    let why = if taken { "Something here has that name already." } else { "The phone didn't allow it." }
+    let _ = Win.message_box(0, wide("Couldn't rename “${leaf_name(from)}”. ${why}"), wide("bloodyfiles"), 0x1_0030)
+    false
+}
+
+/// Windows' own "new folder" makes two on a phone and then can't find them, but copying one there works.
+fn new_folder_on_phone(name: str, dir: str) -> bool needs { Win, Shell, Com, std.Unsafe } {
+    let around = "${temp_dir()}bloodyfiles-${Win.get_current_process_id()}"
+    let empty = join_path(around, name)
+    let _ = Win.create_directory(wide_path(around), 0)
+    let _ = Win.create_directory(wide_path(empty), 0)
+    let ok = transfer(Job { verb: "copy", arg: dir.clone(), paths: [empty.clone()] })
+    let _ = Win.remove_directory(wide_path(empty))
+    let _ = Win.remove_directory(wide_path(around))
+    ok
+}
+
+/// The menu object for files in one folder of a phone, or for that folder when `paths` is empty.
+fn phone_context(paths: Vec<str>, dir: str, hwnd: u64) -> u64 needs { Win, Shell, Com, std.Unsafe } {
+    let from = if paths.len() > 0 { parent_path(paths[0]) ?? "" } else { dir.clone() }
+    let .Ok(at) = open_phone_folder(from) else { return 0 }
+    let out: u64 = 0
+    if paths.len() == 0 {
+        let _ = Com.view_object(method(at.folder, 8), at.folder, hwnd, IID_CONTEXT_MENU, mut out)
+    } else {
+        let names: Vec<str> = []
+        for p in paths { names.push(leaf_name(p)) }
+        let ids = items_called(at.folder, names)
+        if ids.len() > 0 { let _ = Com.ui_object(method(at.folder, 10), at.folder, hwnd, ids.len().to_u32(), ids, IID_CONTEXT_MENU, 0, mut out) }
+    }
+    out
+}
+
+/// Puts files from a phone on the clipboard a second time, now so that other programs can paste them. The
+/// window did it first, so pasting in here never waits for this.
+///
+/// Others get the files through Windows' own object, which fetches them from the phone at that moment. So
+/// this process stays until something else is copied, as File Explorer does, but not forever.
+fn share_phone_files(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
+    let .Ok(at) = open_phone_folder(parent_path(job.paths[0]) ?? "") else { return false }
+    let names: Vec<str> = []
+    for p in job.paths { names.push(leaf_name(p)) }
+    let ids = items_called(at.folder, names)
+    if ids.len() == 0 { return false }
+    let theirs: u64 = 0
+    if Com.ui_object(method(at.folder, 10), at.folder, 0, ids.len().to_u32(), ids, IID_DATA_OBJECT, 0, mut theirs) < 0 { return false }
+    let data: u64 = 0
+    if Shell.create_data(at.place, ids.len().to_u32(), ids, theirs, IID_DATA_OBJECT, mut data) < 0 { return false }
+    if !add_phone_files(data, job.paths) || !still_copied(job.paths) { return false }
+    let tries: u32 = 0
+    while Shell.set_clipboard(data) < 0 {
+        tries += 1
+        if tries == 10 { return false }
+        Win.sleep(15)
+    }
+    let since = Win.get_tick_count()
+    let m = Msg {}
+    while Shell.is_on_clipboard(data) == 0 && Win.get_tick_count() - since < 600_000 {
+        // Other programs' questions arrive as messages.
+        while Win.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            let _ = Win.translate_message(m)
+            let _ = Win.dispatch_message(m)
+        }
+        let _ = Win.wait_for_messages(0, 0, 0, 500, 0x4FF)
+    }
+    if Shell.is_on_clipboard(data) != 0 { return true }
+    // Too long ago. In here, pasting goes on working.
+    let owner = Win.create_window(0x80, wide("STATIC"), wide(""), 0x8000_0000, 0, 0, 0, 0, 0, 0, Win.get_module_handle(0), 0)
+    if open_clipboard_soon(owner) {
+        let _ = Win.empty_clipboard()
+        set_clipboard(phone_format(), wide(std.text.join(job.paths, "\n")))
+        let _ = Win.close_clipboard()
+    }
+    true
+}
+
+/// Whether these are still the files on the clipboard. Something else may have been copied since.
+fn still_copied(paths: Vec<str>) -> bool needs { Win, std.Unsafe } {
+    if !open_clipboard_soon(0) { return false }
+    let mine = phone_files_in(Win.get_clipboard_data(phone_format()))
+    let _ = Win.close_clipboard()
+    mine.len() == paths.len() && mine.len() > 0 && mine[0] == paths[0]
+}
+
+/// Adds our own list of the files to a data object.
+fn add_phone_files(data: u64, paths: Vec<str>) -> bool needs { Win, Com, std.Unsafe } {
+    let units = wide(std.text.join(paths, "\n"))
+    let mem = Win.global_alloc(2, units.len() * 2)
+    if mem == 0 { return false }
+    let p = Win.global_lock(mem)
+    for i in 0..units.len() { p.write_at(i, units[i]) }
+    let _ = Win.global_unlock(mem)
+    // The object owns the memory once it takes it.
+    if Com.set_data(method(data, 7), data, FormatEtc { format: phone_format().to_u16() }, StgMedium { kind: 1, data: mem }, 1) < 0 {
+        let _ = Win.global_free(mem)
+        return false
+    }
+    true
+}
+
+/// The clipboard format for paths on phones, a line for each. Only this program knows it.
+fn phone_format() -> u32 needs { Win } { Win.register_clipboard_format(wide("bloodyfiles phone files")) }
+
+fn phone_files_in(mem: u64) -> Vec<str> needs { Win, std.Unsafe } {
+    let out: Vec<str> = []
+    if mem == 0 { return out }
+    let text = read_wide_at(Win.global_lock(mem).raw())
+    let _ = Win.global_unlock(mem)
+    for p in text.split("\n") { if is_phone(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Whether there are files to paste, from a disk or a phone.
+fn files_to_paste() -> bool needs { Win } { Win.is_clipboard_format(15) != 0 || Win.is_clipboard_format(phone_format()) != 0 }
+
+// ---------------------------------------------------------------------------------------------
+// In the window: what can be done on a phone
+// ---------------------------------------------------------------------------------------------
+
+/// Whether a command means anything there. At its top there are only storages, which stay as they are.
+fn works_on_phone(id: i32, top: bool) -> bool {
+    match id {
+        // Files are only ever copied from a phone. Moving would delete them there, and a pulled cable
+        // could then lose some.
+        CMD_CUT | CMD_TERMINAL | CMD_PIN | CMD_NEW_FILE | CMD_LOCATION => false
+        CMD_NEW | CMD_NEW_FOLDER | CMD_COPY | CMD_PASTE | CMD_RENAME | CMD_DELETE | CMD_MORE | CMD_PROPERTIES => !top
+        _ => true
+    }
+}
+
+/// Takes out what a phone can't do, and the lines that are left with nothing between them.
+pub fn phone_menu(items: Vec<(i32, str)>, top: bool) -> Vec<(i32, str)> {
+    let out: Vec<(i32, str)> = []
+    for i in items {
+        if i.0 != 0 && !works_on_phone(i.0, top) { continue }
+        if i.0 == 0 && (out.len() == 0 || out[out.len() - 1].0 == 0) { continue }
+        out.push((i.0, i.1.clone()))
+    }
+    if out.len() > 0 && out[out.len() - 1].0 == 0 { let _ = try out.pop() }
+    out
+}
+
+/// A connected phone's path from what was typed, like `Pixel 8\Internal storage`.
+pub fn typed_phone(text: str, places: Vec<Place>) -> Option<str> {
+    let typed = text.trim().replace("/", "\\")
+    while typed.ends_with("\\") { typed = sub(typed, 0, typed.len() - 1) }
+    let low = std.text.ascii_lower_str(typed)
+    for p in places {
+        if p.kind != .Phone { continue }
+        let name = std.text.ascii_lower_str(p.label)
+        if low == name { return .Some(p.path.clone()) }
+        if low.starts_with("$name\\") { return .Some(join_path(p.path, sub(typed, name.len() + 1, typed.len()))) }
+    }
+    .None
+}
+
+/// Makes a folder on a phone, through the helper. The list selects it when it's there.
+fn new_phone_folder(h: u64, dir: str) needs { Win, std.sys.Fs } {
+    let name = std.hot.try_with_box_mut<App, str>(state_of(h), { a =>
+        let taken: Set<str> = Set.new()
+        for i in 0..a.listing.entries.len() { let _ = taken.insert(std.text.ascii_lower_str(a.listing.name(i))) }
+        let name = "New folder"
+        let n: u64 = 1
+        while taken.contains(std.text.ascii_lower_str(name)) {
+            n += 1
+            name = "New folder ($n)"
+        }
+        a.select_next = [name.clone()]
+        a.rename_next = a.ui.prefs.on(P_NAME_NEW)
+        a.select_until = Win.get_tick_count() + 10_000
+        name
+    }) ?? return
+    start_job(h, Job { verb: "new-folder", arg: dir.clone(), paths: [name] })
+}

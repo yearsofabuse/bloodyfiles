@@ -388,7 +388,7 @@ pub fn App.filter(a: App) -> str {
 /// Looks for keywords, where Settings or the menu beside the box says.
 fn find_words(h: u64, typed: str) needs { Win, Threads, std.Unsafe } {
     let folder = near_folder(current_path(h))
-    if folder.is_empty() { folder = home_folder() }
+    if folder.is_empty() || is_phone(folder) { folder = home_folder() }
     let s = Search { folder, everywhere: pref(h, P_SEARCH) == 1, words: typed.trim().clone() }
     go(h, s.path(), "", .New)
 }

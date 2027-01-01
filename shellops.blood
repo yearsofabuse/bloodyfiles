@@ -6,9 +6,10 @@ namespace bloodyfiles
 
 pub struct Job {
     /// copy, move, paste-move, recycle, delete, open, terminal, thumb, pick, menu or properties, and for
-    /// the Recycle Bin restore, unbin (delete for good) or empty
+    /// the Recycle Bin restore, unbin (delete for good) or empty. On a phone also rename and new-folder,
+    /// which need no helper elsewhere, and share.
     verb: str
-    /// The destination folder, or `x,y` for `menu`.
+    /// The destination folder, the new name for `rename`, or `x,y` for `menu`.
     arg: str
     paths: Vec<str>
 }
@@ -82,6 +83,11 @@ pub struct BitmapFacts { kind: i32 = 0, width: i32 = 0, height: i32 = 0, stride:
 @derive(Copy)
 pub struct ShellName { kind: u32 = 0, data: [u64; 33] = [0; 33] }
 
+/// `PROPVARIANT`, for a date
+@repr(C)
+@derive(Copy)
+pub struct Variant { kind: u16 = 0, a: u16 = 0, b: u16 = 0, c: u16 = 0, value: u64 = 0, more: u64 = 0 }
+
 pub shareable extern service Shell {
     fn ole_initialize(reserved: u64) -> i32 = "OleInitialize"
     fn ole_flush_clipboard() -> i32 = "OleFlushClipboard"
@@ -92,6 +98,10 @@ pub shareable extern service Shell {
     fn bind_to_parent(pidl: u64, iid: Guid, mut folder: u64, mut last: u64) -> i32 = "SHBindToParent"
     fn bind_to_object(parent: u64, pidl: u64, bind: u64, iid: Guid, mut out: u64) -> i32 = "SHBindToObject"
     fn last_id(pidl: u64) -> u64 = "ILFindLastID"
+    fn item_at(place: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromIDList"
+    fn set_clipboard(data: u64) -> i32 = "OleSetClipboard"
+    fn is_on_clipboard(data: u64) -> i32 = "OleIsCurrentClipboard"
+    fn join_ids(place: u64, id: u64) -> u64 = "ILCombine"
     fn create_data(folder: u64, n: u32, @ptr items: [u64], inner: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateDataObject"
     fn do_drag(h: u64, data: u64, source: u64, allowed: u32, mut effect: u32) -> i32 = "SHDoDragDrop"
     fn register_drop(h: u64, target: u64) -> i32 = "RegisterDragDrop"
@@ -114,8 +124,22 @@ pub shareable extern service Com {
     @indirect fn list_items(f: u64, this: u64, hwnd: u64, kinds: u32, mut out: u64) -> i32
     @indirect fn next_item(f: u64, this: u64, n: u32, mut id: u64, got: u64) -> i32
     @indirect fn name_of(f: u64, this: u64, id: u64, kind: u32, mut out: ShellName) -> i32
+    @indirect fn bind_item(f: u64, this: u64, id: u64, bind: u64, iid: Guid, mut out: u64) -> i32
+    @indirect fn find_item(f: u64, this: u64, hwnd: u64, bind: u64, @ptr name: [u16], eaten: u64, mut out: u64, traits: u64) -> i32
+    @indirect fn open_device(f: u64, this: u64, @ptr link: [u16], about_us: u64) -> i32
+    @indirect fn part_of(f: u64, this: u64, mut out: u64) -> i32
+    @indirect fn add_key(f: u64, this: u64, key: PropKey) -> i32
+    @indirect fn things_in(f: u64, this: u64, flags: u32, @ptr parent: [u16], filter: u64, mut out: u64) -> i32
+    @indirect fn next_things(f: u64, this: u64, n: u32, @ptr mut ids: [u64], mut got: u32) -> i32
+    @indirect fn facts_of(f: u64, this: u64, @ptr id: [u16], keys: u64, mut out: u64) -> i32
+    @indirect fn text_fact(f: u64, this: u64, key: PropKey, mut out: u64) -> i32
+    @indirect fn guid_fact(f: u64, this: u64, key: PropKey, mut out: Guid) -> i32
+    @indirect fn yes_fact(f: u64, this: u64, key: PropKey, mut out: i32) -> i32
+    @indirect fn number_fact(f: u64, this: u64, key: PropKey, mut out: u64) -> i32
+    @indirect fn any_fact(f: u64, this: u64, key: PropKey, mut out: Variant) -> i32
     @indirect fn set_flags(f: u64, this: u64, flags: u32) -> i32
     @indirect fn transfer(f: u64, this: u64, item: u64, dest: u64, name: u64, sink: u64) -> i32
+    @indirect fn set_name(f: u64, this: u64, hwnd: u64, id: u64, @ptr name: [u16], kind: u32, out: u64) -> i32
     @indirect fn remove(f: u64, this: u64, item: u64, sink: u64) -> i32
     @indirect fn ui_object(f: u64, this: u64, hwnd: u64, n: u32, @ptr items: [u64], iid: Guid, reserved: u64, mut out: u64) -> i32
     @indirect fn view_object(f: u64, this: u64, hwnd: u64, iid: Guid, mut out: u64) -> i32
@@ -135,6 +159,9 @@ pub shareable extern service Com {
     @indirect fn show(f: u64, this: u64, owner: u64) -> i32
     @indirect fn set_object(f: u64, this: u64, item: u64) -> i32
     @indirect fn set_text(f: u64, this: u64, @ptr text: [u16]) -> i32
+    @indirect fn save_link(f: u64, this: u64, @ptr file: [u16], remember: i32) -> i32
+    @indirect fn open_link(f: u64, this: u64, @ptr file: [u16], how: u32) -> i32
+    @indirect fn link_path(f: u64, this: u64, @ptr mut buf: [u16], n: i32, data: u64, flags: u32) -> i32
     @indirect fn get_object(f: u64, this: u64, mut out: u64) -> i32
     @indirect fn get_name(f: u64, this: u64, kind: u32, mut out: u64) -> i32
 }
@@ -182,7 +209,12 @@ pub fn set_menu_theme(theme: i32) needs { Win, Com, std.Unsafe } {
 pub fn run_job(job: Job, terminal: i32) -> u8 needs { Win, Shell, Com, ShellCallbacks, std.Unsafe } {
     let _ = Shell.ole_initialize(0)
     let ok = match job.verb {
-        "copy" | "move" | "paste-move" | "recycle" | "delete" => transfer(job)
+        "copy" | "move" | "paste-move" | "recycle" => transfer(job)
+        // The copy engine can't delete from a phone, but the phone's own command can. It asks first.
+        "delete" => if is_phone(job.paths[0]) { shell_menu(job) } else { transfer(job) }
+        "share" => share_phone_files(job)
+        "rename" => rename_on_phone(job.paths, job.arg)
+        "new-folder" => new_folder_on_phone(job.paths[0], job.arg)
         "open" => open_files(job.paths)
         "terminal" => open_terminal(job.arg, terminal)
         "pick" => choose_folder(job)
@@ -192,7 +224,7 @@ pub fn run_job(job: Job, terminal: i32) -> u8 needs { Win, Shell, Com, ShellCall
         "menu" | "properties" | "restore" | "unbin" => shell_menu(job)
         _ => false
     }
-    if job.verb == "paste-move" && ok && Win.open_clipboard(0) != 0 {
+    if job.verb == "paste-move" && ok && open_clipboard_soon(0) {
         // The cut files have moved, so pasting them again would fail.
         let _ = Win.empty_clipboard()
         let _ = Win.close_clipboard()
@@ -202,14 +234,15 @@ pub fn run_job(job: Job, terminal: i32) -> u8 needs { Win, Shell, Com, ShellCall
     if ok { 0 } else { 1 }
 }
 
-fn shell_item(path: str) -> u64 needs { Shell } {
+fn shell_item(path: str) -> u64 needs { Win, Shell, Com, std.Unsafe } {
+    if is_phone(path) { return phone_item(path, IID_SHELL_ITEM) }
     let out: u64 = 0
     let hr = Shell.create_item(wide(path), 0, IID_SHELL_ITEM, mut out)
     if hr < 0 { 0 } else { out }
 }
 
 /// Copy, move and delete through Windows' own engine, with its progress and "replace?" windows.
-fn transfer(job: Job) -> bool needs { Shell, Com, std.Unsafe } {
+fn transfer(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
     if job.paths.len() == 0 { return false }
     let op: u64 = 0
     if Shell.co_create_instance(CLSID_FILE_OPERATION, 0, 23, IID_FILE_OPERATION, mut op) < 0 { return false }
@@ -218,7 +251,14 @@ fn transfer(job: Job) -> bool needs { Shell, Com, std.Unsafe } {
     // Search results can come from many folders, one of which may be the destination.
     let same_folder = false
     for p in job.paths { if !deleting && std.text.eq_ignore_ascii_case(parent_path(p) ?? "", job.arg) { same_folder = true } }
-    let moving = job.verb == "move" || job.verb == "paste-move"
+    let on_phone = is_phone(job.paths[0])
+    // Windows checks this by itself, except on a phone.
+    if on_phone && !deleting && into_itself(job.paths, job.arg) {
+        let _ = Win.message_box(0, wide("A folder can't be copied into itself."), wide("bloodyfiles"), 0x1_0030)
+        return false
+    }
+    // Nothing is ever moved to or from a phone, only copied.
+    let moving = (job.verb == "move" || job.verb == "paste-move") && !on_phone && !is_phone(job.arg)
     // FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING,
     // FOF_RENAMEONCOLLISION, FOFX_RECYCLEONDELETE, FOFX_ADDUNDORECORD.
     let flags: u32 = match job.verb {
@@ -229,18 +269,34 @@ fn transfer(job: Job) -> bool needs { Shell, Com, std.Unsafe } {
     }
     let _ = Com.set_flags(method(op, 5), op, flags)
     let dest: u64 = if deleting { 0 } else { shell_item(job.arg) }
-    if !deleting && dest == 0 { return false }
+    if !deleting && dest == 0 {
+        if is_phone(job.arg) { say_phone_gone(job.arg) }
+        return false
+    }
     defer release(dest)
     let queued: u64 = 0
-    for p in job.paths {
-        // It's already there.
-        if moving && std.text.eq_ignore_ascii_case(parent_path(p) ?? "", job.arg) { continue }
-        let item = shell_item(p)
-        if item == 0 { continue }
-        let hr = match job.verb {
-            "copy" => Com.transfer(method(op, 16), op, item, dest, 0, 0)
-            "move" | "paste-move" => Com.transfer(method(op, 14), op, item, dest, 0, 0)
-            _ => Com.remove(method(op, 18), op, item, 0)
+    // A phone's folder is gone through once for all of its files.
+    let items: Vec<u64> = []
+    if on_phone {
+        for place in phone_places(job.paths) {
+            let item: u64 = 0
+            if Shell.item_at(place, IID_SHELL_ITEM, mut item) >= 0 { items.push(item) }
+            Win.co_task_mem_free(place)
+        }
+        if items.len() == 0 { say_phone_gone(job.paths[0]) }
+    } else {
+        for p in job.paths {
+            // It's already there.
+            if moving && std.text.eq_ignore_ascii_case(parent_path(p) ?? "", job.arg) { continue }
+            let item = shell_item(p)
+            if item != 0 { items.push(item) }
+        }
+    }
+    for item in items {
+        let hr = if deleting {
+            Com.remove(method(op, 18), op, item, 0)
+        } else {
+            Com.transfer(method(op, if moving { 14 } else { 16 }), op, item, dest, 0, 0)
         }
         if hr >= 0 { queued += 1 }
         release(item)
@@ -249,8 +305,25 @@ fn transfer(job: Job) -> bool needs { Shell, Com, std.Unsafe } {
     Com.plain(method(op, 21), op) >= 0
 }
 
-fn open_files(paths: Vec<str>) -> bool needs { Win, Shell, std.Unsafe } {
+/// The files aren't where they were a moment ago.
+fn say_phone_gone(path: str) needs { Win } {
+    let code: u32 = if find_phone(path).is_some() { 3 } else { 1167 }
+    let what = if code == 3 { "It isn't on ${phone_steps(path)[0]} any more, or the phone is locked." } else { phone_problem(code, path) }
+    let _ = Win.message_box(0, wide(what), wide("bloodyfiles"), 0x1_0030)
+}
+
+fn open_files(paths: Vec<str>) -> bool needs { Win, Shell, Com, std.Unsafe } {
     let ok = true
+    if paths.len() > 0 && is_phone(paths[0]) {
+        let places = phone_places(paths)
+        if places.len() == 0 { say_phone_gone(paths[0]) }
+        for place in places {
+            // SEE_MASK_NOASYNC and SEE_MASK_INVOKEIDLIST: Windows fetches a copy and opens that.
+            let info = ExecInfo { cb: std.mem.size_of<ExecInfo>().to_u32(), mask: 0x10C, id_list: place }
+            if Shell.execute(mut info) == 0 { ok = false }
+        }
+        return ok
+    }
     for p in paths {
         let dir = parent_path(p) ?? p.clone()
         // SEE_MASK_NOASYNC: this process ends as soon as the call returns.
@@ -272,7 +345,8 @@ fn send_thumbnail(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
     let size = std.num.parse_u64(parts[1]) ?? return false
     let window = std.num.parse_u64(parts[2]) ?? return false
     let item: u64 = 0
-    if Shell.create_item(wide(job.paths[0]), 0, IID_IMAGE_FACTORY, mut item) < 0 { return false }
+    if is_phone(job.paths[0]) { item = phone_item(job.paths[0], IID_IMAGE_FACTORY) } else { let _ = Shell.create_item(wide(job.paths[0]), 0, IID_IMAGE_FACTORY, mut item) }
+    if item == 0 { return false }
     defer release(item)
     let bitmap: u64 = 0
     if Com.get_image(method(item, 3), item, size | (size << 32), 0, mut bitmap) < 0 { return false }
@@ -325,27 +399,35 @@ fn open_terminal(dir: str, kind: i32) -> bool needs { Win, Shell, std.Unsafe } {
 /// Shows Windows' window for picking a folder, and sends the answer to the window in `job.arg`.
 fn choose_folder(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
     let window = std.num.parse_u64(job.arg) ?? return false
+    let path = ask_folder(0, "Start bloodyfiles in", if job.paths.len() > 0 { job.paths[0].clone() } else { "" })
+    if path.is_empty() { return false }
+    let bytes = std.utf16.utf8_to_utf16(path).len() * 2
+    Win.send_copy(window, 0x4A, 0, CopyData { id: PICKED_FOLDER, size: bytes.to_u32(), data: std.ffi.MutPtr.from_raw<u32>(wide_static(path).raw()) }) != 0
+}
+
+/// Windows' own window for picking a folder, starting in `from`. An empty text when it's cancelled.
+fn ask_folder(owner: u64, title: str, from: str) -> str needs { Win, Shell, Com, std.Unsafe } {
     let dialog: u64 = 0
-    if Shell.co_create_instance(CLSID_OPEN_DIALOG, 0, 1, IID_OPEN_DIALOG, mut dialog) < 0 { return false }
+    if Shell.co_create_instance(CLSID_OPEN_DIALOG, 0, 1, IID_OPEN_DIALOG, mut dialog) < 0 { return "" }
     defer release(dialog)
     // FOS_PICKFOLDERS and FOS_FORCEFILESYSTEM
     let _ = Com.set_flags(method(dialog, 9), dialog, 0x60)
-    let _ = Com.set_text(method(dialog, 17), dialog, wide("Start bloodyfiles in"))
-    if job.paths.len() > 0 {
-        let from = shell_item(job.paths[0])
-        if from != 0 { let _ = Com.set_object(method(dialog, 12), dialog, from) }
-        release(from)
+    let _ = Com.set_text(method(dialog, 17), dialog, wide(title))
+    if !from.is_empty() {
+        let start = shell_item(from)
+        if start != 0 { let _ = Com.set_object(method(dialog, 12), dialog, start) }
+        release(start)
     }
-    if Com.show(method(dialog, 3), dialog, 0) < 0 { return false }
+    if Com.show(method(dialog, 3), dialog, owner) < 0 { return "" }
     let item: u64 = 0
-    if Com.get_object(method(dialog, 20), dialog, mut item) < 0 { return false }
+    if Com.get_object(method(dialog, 20), dialog, mut item) < 0 { return "" }
     defer release(item)
     let text: u64 = 0
     // SIGDN_FILESYSPATH
-    if Com.get_name(method(item, 5), item, 0x8005_8000, mut text) < 0 { return false }
+    if Com.get_name(method(item, 5), item, 0x8005_8000, mut text) < 0 { return "" }
     let path = read_wide_at(text)
-    let bytes = std.utf16.utf8_to_utf16(path).len() * 2
-    Win.send_copy(window, 0x4A, 0, CopyData { id: PICKED_FOLDER, size: bytes.to_u32(), data: std.ffi.MutPtr.from_raw<u32>(text) }) != 0
+    Win.co_task_mem_free(text)
+    path
 }
 
 /// Marks a message that carries a folder's path, not a picture.
@@ -433,10 +515,10 @@ fn shell_menu(job: Job) -> bool needs { Win, Shell, Com, ShellCallbacks, std.Uns
     let command = match job.verb {
         "properties" => "properties"
         "restore" => "undelete"
-        "unbin" => "delete"
+        "unbin" | "delete" => "delete"
         _ => ""
     }
-    let menu_object = if job.verb == "restore" || job.verb == "unbin" { bin_context(job.paths, hwnd) } else { context_menu(job.paths, dir, hwnd) }
+    let menu_object = if job.verb == "restore" || job.verb == "unbin" { bin_context(job.paths, hwnd) } else if is_phone(dir) || (job.paths.len() > 0 && is_phone(job.paths[0])) { phone_context(job.paths, dir, hwnd) } else { context_menu(job.paths, dir, hwnd) }
     if menu_object == 0 { return false }
     // Windows counts the property sheets and copy windows it opens on this reference.
     let count = Shell.heap_alloc_i32(Win.get_process_heap(), 8, 8)

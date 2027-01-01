@@ -516,3 +516,125 @@ test "Properties shows what fits what it's about" {
     let p = Props { main: 0, paths: ["C:\\a\\x.txt"], spots: [(Rect {}, .Place), (Rect {}, .Copy), (Rect {}, .Rule), (Rect {}, .Hidden), (Rect {}, .More)] }
     assert p.after(.None, false) == .Copy && p.after(.Copy, false) == .Hidden && p.after(.More, false) == .Copy && p.after(.None, true) == .More && p.after(.Copy, true) == .More
 }
+
+test "a phone's path shows its name instead of its id, and ends at the phone" {
+    let root = phone_path("usb#vid_18d1&pid_4ee1#1a2b", "Pixel 8")
+    let dcim = join_path(join_path(root, "Internal storage"), "DCIM")
+    assert is_phone(dcim) && !is_phone("C:\\phone") && phone_id(dcim) == "usb#vid_18d1&pid_4ee1#1a2b"
+    assert plain_path(dcim) == "Pixel 8\\Internal storage\\DCIM" && plain_path("C:\\a") == "C:\\a" && plain_path(root) == "Pixel 8"
+    assert std.text.join(phone_steps(dcim), ",") == "Pixel 8,Internal storage,DCIM" && phone_root(dcim) == root && root_len(dcim) == root.len()
+    assert leaf_name(dcim) == "DCIM" && leaf_name(root) == "Pixel 8" && (parent_path(dcim) ?? "") == join_path(root, "Internal storage") && parent_path(root).is_none()
+    // Files go into its storages, not beside them.
+    assert phone_takes_files(dcim) && !phone_takes_files(root) && !phone_takes_files("C:\\a")
+    // A name can't break the path apart.
+    assert phone_steps(phone_path("x", "A|B\\C")).len() == 1
+}
+
+test "phones say what to do in plain words" {
+    let pixel = phone_path("usb#vid_18d1&pid_4ee1#1", "Pixel 8")
+    assert phone_problem(1167, pixel) == "Pixel 8 isn't connected. Plug it in, and its files show up here."
+    assert phone_problem(CHARGING, pixel).contains("only charging") && phone_problem(LOCKED, pixel).contains("File transfer")
+    assert phone_problem(LOCKED, phone_path("usb#vid_05ac&pid_12a8#1", "iPhone")) == "Unlock iPhone, and tap Allow or Trust if it asks."
+    assert phone_problem(3, pixel) == "This folder isn't on Pixel 8 any more." && phone_problem(31, pixel).contains("error 31")
+}
+
+test "a phone's link gives its id, and its dates become Windows' own" {
+    assert link_id("\\\\?\\USB#VID_18D1&PID_4EE1#1A2B#{6ac27878-a6fa-4155-ba85-f98f491d4f33}") == "usb#vid_18d1&pid_4ee1#1a2b"
+    assert link_id("\\\\?\\usb#vid_18d1&pid_4ee7&mi_01#6&1#{f72fe0d4-cbcb-407d-8814-9ed673d0dd6b}") == "usb#vid_18d1&pid_4ee7&mi_01#6&1"
+    // 1 January 2000, and noon the day after.
+    assert ticks_of_days(36526.0) == 125_911_584_000_000_000 && ticks_of_days(36527.5) == 125_911_584_000_000_000 + 1_296_000_000_000
+    assert ticks_of_days(0.0) == 0
+}
+
+priv fn sent(name: str, attrs: u32, size: u64, time: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    add_record(mut out, Thing { name: name.clone(), attrs, size, time })
+    out
+}
+
+test "what the helper sends arrives whole, however it's cut up" {
+    let all = sent("DCIM", 16, 0, 7)
+    for b in sent("日本.jpg", 0, 5_000_000_000, 125_911_584_000_000_000) { all.push(b) }
+    for w in [3u32, 0xFFFF_FFFF, 0, 0, 0, 0] { for i in 0..4u32 { all.push(((w >> (i * 8)) & 0xFF).to_u8()) } }
+    for step in [1u64, 7, 24, 500] {
+        let l = Listing.empty()
+        let bytes: Vec<u8> = []
+        let ended = false
+        let at: u64 = 0
+        while at < all.len() {
+            let to = if at + step < all.len() { at + step } else { all.len() }
+            for i in at..to { bytes.push(all[i]) }
+            at = to
+            assert !ended
+            ended = take_records(mut bytes, mut l)
+        }
+        assert ended && l.error == 3 && l.entries.len() == 2 && l.name(0) == "DCIM" && l.name(1) == "日本.jpg"
+        assert l.entries[0].attrs == 16 && l.entries[1].size == 5_000_000_000 && l.entries[1].mtime == 125_911_584_000_000_000
+    }
+}
+
+test "a phone's menus leave out what it can't do" {
+    let whole: Vec<(i32, str)> = [(CMD_OPEN, "Open"), (0, ""), (CMD_CUT, "Cut"), (CMD_COPY, "Copy"), (0, ""), (CMD_PIN, "Pin"), (0, ""), (CMD_DELETE, "Delete"), (0, ""), (CMD_TERMINAL, "Terminal")]
+    let names: Vec<str> = []
+    for i in phone_menu(whole, false) { names.push(if i.0 == 0 { "-" } else { i.1.clone() }) }
+    assert std.text.join(names, " ") == "Open - Copy - Delete"
+    assert phone_menu(whole, true).len() == 1
+}
+
+test "a connected phone's path can be typed" {
+    let places: Vec<Place> = [Place { kind: .Drive, label: "Windows (C:)", path: "C:\\", glyph: 0, detail: "", used: 0 }, Place { kind: .Phone, label: "Pixel 8", path: "|phone|u|Pixel 8", glyph: 0, detail: "", used: 0 }]
+    assert (typed_phone(" pixel 8\\ ", places) ?? "") == "|phone|u|Pixel 8"
+    assert (typed_phone("Pixel 8/Internal storage/DCIM/", places) ?? "") == "|phone|u|Pixel 8\\Internal storage\\DCIM"
+    assert typed_phone("Pixel 80", places).is_none() && typed_phone("windows (c:)", places).is_none()
+}
+
+test "files are only copied to and from a phone, and never into themselves" {
+    let dcim: Vec<str> = ["|phone|u|Pixel 8\\Internal storage\\DCIM"]
+    assert drop_effect(dcim, "C:\\b", 4, 7, 1) == DROP_COPY && drop_effect(["C:\\a\\x"], "|phone|u|Pixel 8\\Internal storage", 4, 7, 1) == DROP_COPY
+    assert drop_effect(["C:\\a\\x"], "|phone|u|Pixel 8", 0, 7, 0) == 0 && drop_effect(dcim, BIN, 0, 7, 0) == 0
+    assert drop_effect(dcim, "|phone|u|Pixel 8\\Internal storage", 0, 7, 0) == 0 && drop_effect(dcim, "C:\\b", 0, DROP_MOVE, 0) == 0
+    assert drop_effect(dcim, "|phone|u|pixel 8\\internal storage\\dcim\\Camera", 0, 7, 0) == 0 && drop_effect(dcim, dcim[0], 0, 7, 0) == 0
+    assert into_itself(["C:\\a"], "c:\\A\\b") && !into_itself(["C:\\a"], "C:\\ab")
+}
+
+test "the installer goes by its name, even when a browser added a number" {
+    assert is_setup_name("C:\\Downloads\\bloodyfiles-setup.exe") && is_setup_name("C:\\Downloads\\Bloodyfiles-Setup (1).exe")
+    assert !is_setup_name("C:\\Downloads\\bloodyfiles.exe") && !is_setup_name("C:\\bloodyfiles-setup\\bloodyfiles.exe")
+}
+
+test "the installer makes a folder of its own in the one that's picked" {
+    assert install_folder("D:\\Apps") == "D:\\Apps\\bloodyfiles" && install_folder("D:\\") == "D:\\bloodyfiles"
+    assert install_folder("D:\\Apps\\BloodyFiles") == "D:\\Apps\\BloodyFiles"
+}
+
+test "the installer's window says what it's about to do and what it did" {
+    let p = Setup { choices: Choices { folder: "D:\\bloodyfiles" } }
+    assert p.label(.Go) == "Install" && p.subtitle() == "Version $VERSION" && p.parts().len() == 4
+    p.open = true
+    assert p.parts().len() == 5 && p.words() == "bloodyfiles is open. Its windows will close."
+    p.was = VERSION
+    assert p.label(.Go) == "Install again" && p.subtitle() == "Version $VERSION"
+    p.was = "0.1.0"
+    assert p.label(.Go) == "Update" && p.subtitle() == "Version $VERSION, in place of 0.1.0"
+    p.stage = .Failed
+    assert p.title() == "That didn't work" && p.label(.Go) == "Back" && p.label(.Close) == "Close"
+    p.was = ""
+    assert p.title() == "It isn't installed"
+    p.stage = .Done
+    p.choices.menu = false
+    assert p.title() == "bloodyfiles is installed" && p.label(.Go) == "Open bloodyfiles" && p.words() == "It's in the Start menu."
+    p.choices.start = false
+    assert p.words() == "It's in D:\\bloodyfiles."
+    p.removing = true
+    assert p.label(.Go) == "Close" && p.words().contains("settings are still there")
+    p.with_settings = true
+    assert p.words().contains("your settings are gone")
+}
+
+test "Tab goes round the installer's buttons and switches, both ways" {
+    let p = Setup { choices: Choices { folder: "D:\\" } }
+    assert p.after(.None, false) == .None
+    for s in [Spot.Folder, .Change, .Start, .Words, .Go, .Close] { p.spots.push((Rect {}, s)) }
+    assert p.after(.None, false) == .Change && p.after(.Change, false) == .Start && p.after(.Start, false) == .Go && p.after(.Close, false) == .Change
+    assert p.after(.None, true) == .Close && p.after(.Change, true) == .Close && p.after(.Go, true) == .Start
+}

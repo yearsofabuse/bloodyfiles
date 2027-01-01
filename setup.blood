@@ -1,0 +1,456 @@
+/// The installer's window, and the one that removes bloodyfiles again. Both look like the rest of the app,
+/// and follow its settings if there are any.
+namespace bloodyfiles
+
+pub const SETUP_CLASS: str = "bloodyfiles.setup"
+const SETUP_WIDTH: i32 = 460
+/// Where the choices start, below the icon and the name.
+const SETUP_TOP: i32 = 124
+
+@derive(Copy, Eq)
+pub enum Spot {
+    None
+    Folder
+    /// The button beside the folder.
+    Change
+    Start
+    Desktop
+    RightClick
+    Settings
+    /// A few words, over several lines.
+    Words
+    /// The buttons at the bottom. `Go` is the one in color.
+    Go
+    Close
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Ask, Done, Failed }
+
+pub struct Setup {
+    ui: Ui = Ui {}
+    removing: bool = false
+    /// The version that's there already, or empty.
+    was: str = ""
+    choices: Choices = Choices { folder: "" }
+    with_settings: bool = false
+    /// Whether bloodyfiles is open, so its windows would close.
+    open: bool = false
+    stage: Stage = .Ask
+    why: str = ""
+    spots: Vec<(Rect, Spot)> = []
+    hot: Spot = .None
+    focus: Spot = .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// What it says
+// ---------------------------------------------------------------------------------------------
+
+pub fn Setup.parts(p: Setup) -> Vec<Spot> {
+    if p.stage != .Ask { return [.Words] }
+    if p.removing { return [.Words, .Settings] }
+    let out: Vec<Spot> = [.Folder, .Start, .Desktop, .RightClick]
+    if p.open { out.push(.Words) }
+    out
+}
+
+pub fn Setup.title(p: Setup) -> str {
+    match p.stage {
+        .Ask => if p.removing { "Remove bloodyfiles?" } else { "bloodyfiles" }
+        .Done => if p.removing { "bloodyfiles is removed" } else if p.was.is_empty() { "bloodyfiles is installed" } else { "bloodyfiles is up to date" }
+        .Failed => if p.removing || !p.was.is_empty() { "That didn't work" } else { "It isn't installed" }
+    }
+}
+
+pub fn Setup.subtitle(p: Setup) -> str {
+    if p.removing { return if p.was.is_empty() { "" } else { "Version ${p.was}" } }
+    if p.stage != .Ask || p.was.is_empty() || p.was == VERSION { return "Version $VERSION" }
+    "Version $VERSION, in place of ${p.was}"
+}
+
+pub fn Setup.words(p: Setup) -> str {
+    match p.stage {
+        .Failed => p.why.clone()
+        .Done => {
+            if p.removing { return if p.with_settings { "The program, its shortcuts and your settings are gone. Your files weren't touched." } else { "The program and its shortcuts are gone. Your settings are still there, in case you come back." } }
+            let menu = if p.choices.menu { " You can also right-click a folder and pick “Open in bloodyfiles”. Windows 11 keeps that under “Show more options”." } else { "" }
+            if p.choices.start { "It's in the Start menu.$menu" } else if p.choices.desktop { "It's on your desktop.$menu" } else { "It's in ${p.choices.folder}.$menu" }
+        }
+        .Ask => {
+            let open = if p.open { "bloodyfiles is open. Its windows will close." } else { "" }
+            if p.removing { "This takes away the program and its shortcuts. Your files aren't touched.${if p.open { " $open" } else { "" }}" } else { open }
+        }
+    }
+}
+
+pub fn Setup.label(p: Setup, s: Spot) -> str {
+    match s {
+        .Folder => "Folder"
+        .Change => "Change…"
+        .Start => "Start menu"
+        .Desktop => "Desktop shortcut"
+        .RightClick => "“Open in bloodyfiles” in folders' right-click menu"
+        .Settings => "Delete my settings too"
+        .Go => match p.stage {
+            .Ask => if p.removing { "Remove" } else if p.was.is_empty() { "Install" } else if p.was == VERSION { "Install again" } else { "Update" }
+            .Done => if p.removing { "Close" } else { "Open bloodyfiles" }
+            .Failed => if p.removing { "Try again" } else { "Back" }
+        }
+        .Close => if p.stage == .Ask { "Cancel" } else { "Close" }
+        _ => ""
+    }
+}
+
+fn Setup.is_on(p: Setup, s: Spot) -> bool {
+    match s {
+        .Start => p.choices.start
+        .Desktop => p.choices.desktop
+        .RightClick => p.choices.menu
+        .Settings => p.with_settings
+        _ => false
+    }
+}
+
+fn is_choice(s: Spot) -> bool { s == .Start || s == .Desktop || s == .RightClick || s == .Settings }
+
+// ---------------------------------------------------------------------------------------------
+// How it's drawn
+// ---------------------------------------------------------------------------------------------
+
+/// Places everything, and answers how tall the window has to be.
+fn Setup.arrange(mut p: Setup, dc: u64) -> i32 needs { Win } {
+    let ui = p.ui
+    let left = ui.px(12)
+    let right = ui.px(SETUP_WIDTH) - left
+    p.spots.clear()
+    let y = ui.px(SETUP_TOP)
+    for part in p.parts() {
+        let h = ui.px(if part == .Folder { 58 } else { 44 })
+        if part == .Words {
+            let box = Rect { right: right - left - ui.px(16) }
+            let _ = Win.select_object(dc, ui.font)
+            let _ = Win.draw_text(dc, wide(p.words()), -1, mut box, 0x2C10)
+            h = box.bottom + ui.px(14)
+        }
+        p.spots.push((Rect { left, top: y, right, bottom: y + h }, part))
+        if part == .Folder {
+            let w = text_width(dc, ui.font, p.label(.Change)) + ui.px(28)
+            p.spots.push((Rect { left: right - ui.px(12) - w, top: y + ui.px(13), right: right - ui.px(12), bottom: y + ui.px(45) }, .Change))
+        }
+        y += h + ui.px(4)
+    }
+    y += ui.px(10)
+    let x = right
+    let buttons: Vec<Spot> = if p.stage == .Done && p.removing { [.Go] } else { [.Go, .Close] }
+    for b in buttons {
+        let w = larger(text_width(dc, ui.font, p.label(b)) + ui.px(36), ui.px(92))
+        p.spots.push((Rect { left: x - w, top: y, right: x, bottom: y + ui.px(34) }, b))
+        x -= w + ui.px(8)
+    }
+    y + ui.px(46)
+}
+
+fn Setup.hit(p: Setup, x: i32, y: i32) -> Spot {
+    let found = Spot.None
+    for s in p.spots {
+        let r = s.0
+        // The Change button lies on top of the folder.
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom && s.1 != .Words && s.1 != .Folder { found = s.1 }
+    }
+    found
+}
+
+/// What Tab goes to after this, round everything that can be pressed.
+pub fn Setup.after(p: Setup, from: Spot, back: bool) -> Spot {
+    let all: Vec<Spot> = []
+    for s in p.spots { if s.1 != .Words && s.1 != .Folder { all.push(s.1) } }
+    if all.len() == 0 { return .None }
+    for i in 0..all.len() {
+        if all[i] == from { return all[if back { (i + all.len() - 1) % all.len() } else { (i + 1) % all.len() }] }
+    }
+    all[if back { all.len() - 1 } else { 0 }]
+}
+
+fn Setup.paint(p: Setup, v: Canvas) needs { Win, Gfx, std.Unsafe } {
+    let ui = p.ui
+    let s = skin_of(ui)
+    let w = ui.px(SETUP_WIDTH)
+    v.text(ui.small, if p.removing { "Uninstall" } else { "Setup" }, Rect { left: ui.px(18), right: w - ui.px(60), bottom: ui.px(40) }, s.dim, 0)
+    v.app_icon(ui, Rect { left: ui.px(20), top: ui.px(50), right: ui.px(76), bottom: ui.px(106) })
+    let sub = p.subtitle()
+    let words = Rect { left: ui.px(92), right: w - ui.px(20), top: ui.px(if sub.is_empty() { 60 } else { 49 }), bottom: ui.px(if sub.is_empty() { 96 } else { 81 }) }
+    v.text(ui.title, p.title(), words, s.text, 0)
+    v.text(ui.small, sub, Rect { top: ui.px(83), bottom: ui.px(103), ..words }, s.dim, 0)
+    for spot in p.spots {
+        let r = spot.0
+        if !overlaps(r, v.area) { continue }
+        let hot = p.hot == spot.1
+        let edge = if p.focus == spot.1 { s.accent } else { s.field_edge }
+        match spot.1 {
+            .Words => v.lines(ui.font, p.words(), Rect { left: r.left + ui.px(8), right: r.right - ui.px(8), top: r.top + ui.px(2), bottom: r.bottom }, s.text, 0)
+            .Folder => {
+                v.shape(r, ui.round(7), s.card, s.card_edge)
+                let room = Rect { left: r.left + ui.px(16), right: r.right - ui.px(118), ..r }
+                v.text(ui.small, p.label(.Folder), Rect { top: r.top + ui.px(9), bottom: r.top + ui.px(27), ..room }, s.dim, 0)
+                v.path(ui.font, p.choices.folder, Rect { top: r.top + ui.px(27), bottom: r.top + ui.px(49), ..room }, s.text)
+            }
+            .Change => v.button(ui, r, p.label(.Change), hot, edge, s)
+            .Close => v.button(ui, r, p.label(.Close), hot, edge, s)
+            .Go => {
+                v.shape(r, ui.round(6), s.accent, if p.focus == .Go { s.text } else { 0 })
+                if hot { v.shape(r, ui.round(6), s.hover, 0) }
+                v.text(ui.font, p.label(.Go), r, s.on_accent, DT_CENTER)
+            }
+            _ => {
+                v.shape(r, ui.round(7), s.card, if p.focus == spot.1 { s.accent } else { s.card_edge })
+                if hot { v.shape(r, ui.round(7), s.hover, 0) }
+                let at = r.right - ui.px(16)
+                let switch = Rect { left: at - ui.px(40), right: at, ..r.middle(ui.px(40), ui.px(20)) }
+                v.text(ui.font, p.label(spot.1), Rect { left: r.left + ui.px(16), right: switch.left - ui.px(8), ..r }, s.text, 0)
+                v.switch(ui, switch, p.is_on(spot.1), s)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------------------------
+
+/// Shows the window until it's closed, or with `quiet` does the usual without one. Answers the exit code.
+pub fn run_setup(removing: bool, quiet: bool) -> u8 needs { Win, Gfx, Shell, Com, Procs, std.Unsafe, std.sys.Fs } {
+    let _ = Shell.ole_initialize(0)
+    if quiet {
+        let wrong = if removing { uninstall(false) } else { install(usual_choices()) }
+        return if wrong.is_empty() { 0 } else { 1 }
+    }
+    let inst = Win.get_module_handle(0)
+    let _ = Win.register_class(WndClassExW {
+        cb_size: std.mem.size_of<WndClassExW>().to_u32(), style: 8, wnd_proc: Procs.setup_proc()
+        cls_extra: 0, wnd_extra: 0, instance: inst, icon: Win.load_icon(inst, 1), cursor: Win.load_cursor(0, 32512)
+        background: 0, menu_name: 0, class_name: wide_static(SETUP_CLASS), icon_sm: 0
+    })
+    let p = Setup { removing, was: installed_version(), choices: usual_choices() }
+    for (_, process) in windows_of(join_path(p.choices.folder, PROGRAM)) {
+        p.open = true
+        let _ = Win.close_handle(process)
+    }
+    // WS_POPUP, WS_CAPTION, WS_SYSMENU and WS_MINIMIZEBOX, and WS_EX_APPWINDOW for the taskbar.
+    let w = Win.create_window(0x4_0000, wide(SETUP_CLASS), wide(if removing { "Remove bloodyfiles" } else { "bloodyfiles setup" }), 0x80CA_0000, 0, 0, 10, 10, 0, 0, inst, 0)
+    if w == 0 { return 4 }
+    let _ = Win.set_window_long(w, GWLP_USERDATA, std.hot.box_new<Setup>(move p).to_i64())
+    dress_setup(w)
+    let own = Rect {}
+    let screen = MonitorInfo {}
+    let _ = Win.get_window_rect(w, mut own)
+    if Win.get_monitor_info(Win.monitor_from_window(w, 1), mut screen) != 0 {
+        let to = screen.work.middle(own.width(), own.height())
+        let _ = Win.set_window_pos(w, 0, to.left, to.top, 0, 0, 0x15)
+    }
+    let _ = Win.show_window(w, 5)
+    let m = Msg {}
+    while Win.get_message(mut m, 0, 0, 0) > 0 {
+        let _ = Win.translate_message(m)
+        let _ = Win.dispatch_message(m)
+    }
+    let failed = m.wparam == 1
+    if failed { 1 } else { 0 }
+}
+
+/// Fonts and colors, and the size that everything needs.
+fn dress_setup(w: u64) needs { Win, Gfx, std.Unsafe, std.sys.Fs } {
+    let prefs = load_settings().prefs
+    let dark = wants_dark(prefs)
+    let ui = Ui { main: w, prefs, dark, dpi: scaled_dpi(w, prefs), system_accent: windows_accent(), glass: dress_frame(w, prefs, dark) }
+    ui.load_fonts(w)
+    let old = std.hot.try_with_box_mut<Setup, Ui>(state_of(w), { p =>
+        let was = p.ui
+        p.ui = ui
+        was
+    }) ?? Ui {}
+    old.drop_fonts()
+    dress_edge(w, ui)
+    fit_setup(w)
+}
+
+/// Gives the window the height its words and buttons need now.
+fn fit_setup(w: u64) needs { Win } {
+    let dc = Win.get_dc(w)
+    let (wide_, tall) = std.hot.try_with_box_mut<Setup, (i32, i32)>(state_of(w), { p =>
+        let h = p.arrange(dc)
+        (p.ui.px(SETUP_WIDTH), h)
+    }) ?? (10, 10)
+    let _ = Win.release_dc(w, dc)
+    let _ = Win.set_window_pos(w, 0, 0, 0, wide_, tall, 0x36)
+    redraw(w)
+}
+
+@c_fn("bf_setup_proc")
+pub fn setup_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Win, Gfx, Shell, Com, std.sys.Host } { on_setup_message(h, m, w, l) }
+}
+
+fn on_setup_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Com, std.Unsafe, std.sys.Fs } {
+    match m {
+        // All of it is ours to draw. Windows knows where its buttons are, and the top moves the window.
+        0x0083 if w != 0 => {}
+        0x0084 => {
+            let answer: i64 = 0
+            if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
+            let at = Point { x: low(l), y: high(l) }
+            let _ = Win.screen_to_client(h, mut at)
+            return if setup_spot(h, at.x, at.y) == .None { 2 } else { 1 }
+        }
+        0x02A2 => {
+            let answer: i64 = 0
+            if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
+            return Win.def_window_proc(h, m, w, l)
+        }
+        0x000F => paint_setup(h)
+        0x0014 => return 1
+        0x0200 => {
+            point_setup(h, setup_spot(h, low(l), high(l)))
+            let _ = Win.track_leave(TrackMouse { cb: 24, flags: 2, hwnd: h, hover: 0 })
+        }
+        0x02A3 => point_setup(h, .None)
+        0x0201 | 0x0203 => press_setup(h, setup_spot(h, low(l), high(l)))
+        0x0100 => setup_key(h, w)
+        // WM_SETTINGCHANGE, and WM_DPICHANGED for a monitor with another scale.
+        0x001A | 0x02E0 => dress_setup(h)
+        0x0002 => {
+            let state = state_of(h)
+            let _ = Win.set_window_long(h, GWLP_USERDATA, 0)
+            let failed = if std.hot.try_box_into_inner<Setup>(state) is .Some(p) { p.stage == .Failed } else { false }
+            Win.post_quit_message(if failed { 1 } else { 0 })
+        }
+        _ => return Win.def_window_proc(h, m, w, l)
+    }
+    0
+}
+
+fn setup_spot(h: u64, x: i32, y: i32) -> Spot needs { Win } { std.hot.try_with_box<Setup, Spot>(state_of(h), { p => p.hit(x, y) }) ?? .None }
+
+fn point_setup(h: u64, s: Spot) needs { Win } {
+    let changed = std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p =>
+        let was = p.hot
+        p.hot = s
+        was != s
+    }) ?? false
+    if changed { redraw(h) }
+}
+
+fn paint_setup(h: u64) needs { Win, Gfx, std.Unsafe } {
+    let ps = PaintStruct {}
+    let dc = Win.begin_paint(h, mut ps)
+    let ui = std.hot.try_with_box<Setup, Ui>(state_of(h), { p => p.ui }) ?? Ui {}
+    if ui.font != 0 {
+        let s = skin_of(ui)
+        let all = client(h)
+        let close = Rect {}
+        let _ = Gfx.dwm_get_rect(h, 5, mut close, 16)
+        let y: i32 = 0
+        while y < all.bottom {
+            let area = Rect { top: y, bottom: smaller(y + ui.px(180), all.bottom), ..all }.within(ps.rect)
+            y += ui.px(180)
+            if area.is_empty() { continue }
+            let v = Canvas.open(dc, area, ui.theme)
+            if s.base != 0 {
+                v.clear(area, s.base)
+                if ui.glass { v.clear_around(close, ui.px(64), s.base) }
+            }
+            if !close.is_empty() { v.clear(close, 0) }
+            let _ = std.hot.try_with_box<Setup, bool>(state_of(h), { p =>
+                p.paint(v)
+                true
+            })
+            v.close()
+        }
+    }
+    let _ = Win.end_paint(h, ps)
+}
+
+fn setup_key(h: u64, k: u64) needs { Win, Gfx, Shell, Com, std.Unsafe, std.sys.Fs } {
+    match k {
+        0x1B => { let _ = Win.post_message(h, 0x10, 0, 0) }
+        0x09 | 0x26 | 0x28 => {
+            let back = k == 0x26 || (k == 0x09 && key_down(0x10))
+            let _ = std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p =>
+                p.focus = p.after(p.focus, back)
+                true
+            })
+            redraw(h)
+        }
+        0x0D | 0x20 => {
+            let on = std.hot.try_with_box<Setup, Spot>(state_of(h), { p => p.focus }) ?? .None
+            // Enter does the main thing, unless it's on a button.
+            if on != .None && (k == 0x20 || !is_choice(on)) { press_setup(h, on) } else if k == 0x0D { press_setup(h, .Go) }
+        }
+        _ => {}
+    }
+}
+
+fn press_setup(h: u64, s: Spot) needs { Win, Gfx, Shell, Com, std.Unsafe, std.sys.Fs } {
+    match s {
+        .Close => { let _ = Win.post_message(h, 0x10, 0, 0) }
+        .Start | .Desktop | .RightClick | .Settings => {
+            let _ = std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p =>
+                match s {
+                    .Start => { p.choices.start = !p.choices.start }
+                    .Desktop => { p.choices.desktop = !p.choices.desktop }
+                    .RightClick => { p.choices.menu = !p.choices.menu }
+                    _ => { p.with_settings = !p.with_settings }
+                }
+                true
+            })
+            redraw(h)
+        }
+        .Change => {
+            let now = std.hot.try_with_box<Setup, str>(state_of(h), { p => p.choices.folder.clone() }) ?? ""
+            let picked = ask_folder(h, "Install bloodyfiles in", parent_path(now) ?? "")
+            if picked.is_empty() { return }
+            let _ = std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p =>
+                p.choices.folder = install_folder(picked)
+                true
+            })
+            redraw(h)
+        }
+        .Go => {
+            let (stage, removing, settings, c) = std.hot.try_with_box<Setup, (Stage, bool, bool, Choices)>(state_of(h), { p => (p.stage, p.removing, p.with_settings, p.choices.clone()) }) ?? return
+            if stage == .Done {
+                if !removing { open_program(c.folder) }
+                let _ = Win.post_message(h, 0x10, 0, 0)
+                return
+            }
+            // Back to the choices, as another folder may do.
+            if stage == .Failed && !removing { return show_stage(h, .Ask, "") }
+            let busy = Win.set_cursor(Win.load_cursor(0, 32514))
+            let wrong = if removing { uninstall(settings) } else { install(c) }
+            let _ = Win.set_cursor(busy)
+            show_stage(h, if wrong.is_empty() { .Done } else { .Failed }, wrong)
+        }
+        _ => {}
+    }
+}
+
+fn show_stage(h: u64, stage: Stage, why: str) needs { Win } {
+    let _ = std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p =>
+        p.stage = stage
+        p.why = why.clone()
+        p.open = false
+        p.hot = .None
+        p.focus = .None
+        true
+    })
+    fit_setup(h)
+}
+
+fn open_program(folder: str) needs { Win } {
+    let cmd = wide("\"${join_path(folder, PROGRAM)}\"")
+    let pi = ProcessInfo {}
+    let si = StartupInfoW { cb: std.mem.size_of<StartupInfoW>().to_u32() }
+    if Win.create_process(0, mut cmd, 0, 0, 0, 0, 0, wide(folder), si, mut pi) == 0 { return }
+    let _ = Win.allow_set_foreground(pi.pid)
+    let _ = Win.close_handle(pi.thread)
+    let _ = Win.close_handle(pi.process)
+}

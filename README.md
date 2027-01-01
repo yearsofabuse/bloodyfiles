@@ -6,11 +6,11 @@
 
 **A small, native file explorer for Windows 11, written in [Blood](https://github.com/anomalyco/blood).**
 
-Tabs, fast search, glass, a preview pane and 76 settings, in one 983 KB program that uses about 3.5 MB of memory.
+Tabs, fast search, glass, a preview pane, Android phones and 76 settings, in one 1.1 MB program that uses about 3.5 MB of memory.
 
-[![Version 0.6.0](https://img.shields.io/badge/version-0.6.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 0.7.0](https://img.shields.io/badge/version-0.7.0-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
-[![983 KB](https://img.shields.io/badge/size-983_KB-2ea043?style=flat-square)](#small-on-purpose)
+[![1.1 MB](https://img.shields.io/badge/size-1.1_MB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
 [![MIT license](https://img.shields.io/badge/license-MIT-6e7781?style=flat-square)](LICENSE)
 
@@ -22,32 +22,40 @@ Tabs, fast search, glass, a preview pane and 76 settings, in one 983 KB program 
 
 ## Small on purpose
 
-| | bloodyfiles 0.6.0 |
+| | bloodyfiles 0.7.0 |
 |:--|--:|
 | Memory in a normal folder | **3.5 MB** |
 | Memory in a folder of 100,000 files | **12.1 MB** |
 | Memory while searching the whole PC | **5 to 8 MB** |
 | Time to open those 100,000 files | **0.2 to 0.35 s** |
 | CPU while idle | **0 ms** |
-| Program size | **983 KB** |
+| Program size | **1.1 MB** |
 
 Measured on one Windows 11 PC. Memory is the private working set. The highest reading was about 30 MB, after refreshing those 100,000 files 18 times with every one of them selected.
 
 ## Install
 
-1. Download `bloodyfiles.exe` from the [latest release](../../releases/latest).
-2. Run it. There's nothing to install.
+The [latest release](../../releases/latest) has two downloads. Pick one:
+
+| Download | What it does |
+|:--|:--|
+| `bloodyfiles-setup.exe` | Installs bloodyfiles, or updates the version you have. It can add a Start menu entry, a desktop shortcut and **Open in bloodyfiles** to the right-click menu of folders. |
+| `bloodyfiles.exe` | Runs from any folder, with nothing to install. |
+
+<img src="docs/images/installer.png" width="440" alt="The installer, with the folder it installs to and switches for the Start menu, a desktop shortcut and the right-click menu">
+
+It installs for your account only, so it never asks for administrator rights. To remove it, go to **Settings > Apps > Installed apps** in Windows. Your files stay as they are, and you choose whether your settings go too.
+
+Neither file is signed yet, so Windows may warn you the first time. They're the same program under two names, and each release lists its SHA-256 so you can check it:
+
+```powershell
+Get-FileHash bloodyfiles-setup.exe
+```
 
 To open a folder straight away, pass its path:
 
 ```powershell
 bloodyfiles.exe "C:\Projects"
-```
-
-The program isn't signed yet, so Windows may warn you the first time. Each release lists a SHA-256 you can check:
-
-```powershell
-Get-FileHash bloodyfiles.exe
 ```
 
 ## Features
@@ -58,6 +66,7 @@ Get-FileHash bloodyfiles.exe
 - **Groups by date.** Today, Yesterday, This week and so on, each of which folds away.
 - **Search by keywords, or go to a path.** One box does both, for this folder or the whole PC. [More below](#search).
 - **Recycle Bin in a tab.** See where each file was and when you deleted it, then restore it, delete it for good or empty the bin.
+- **Android phones.** Plug one in and it's in the sidebar under its own name. Copy files both ways, rename, delete and make folders. If it's locked or only charging, bloodyfiles says what to tap.
 - **Properties that match.** Size, dates, owner, what you're allowed to do, and switches for read-only and hidden. Folders are counted while you watch.
 - **A sidebar that's yours.** Pin folders, see how full each drive is, and hide what you don't use.
 - **Stays up to date.** Changes from other programs show up as they happen.
@@ -167,7 +176,7 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 
 | File | What's in it |
 |:--|:--|
-| `main.blood` | Starts the window or a helper job |
+| `main.blood` | Starts the window, a helper job or the installer |
 | `app.blood` | Messages, navigation, selection, commands and keys |
 | `menus.blood` | How menus look, and typing a letter in one |
 | `view.blood` | Layout and everything around the file list |
@@ -182,6 +191,8 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 | `places.blood` | Sidebar folders and drives |
 | `bin.blood` | Reading the Recycle Bin |
 | `props.blood`, `facts.blood` | The Properties window, and what it finds out in the background |
+| `phones.blood` | Finding phones, listing their folders and changing files on them |
+| `install.blood`, `setup.blood` | Installing and removing, and the window for it |
 | `win.blood` | The Win32 functions it uses |
 
 </details>
@@ -191,6 +202,8 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 - There's one view, a list with columns. Icon and tile views don't exist yet.
 - Search looks at names, not at what's inside files. It reads the disk each time instead of keeping an index, so the whole PC can take half a minute or more.
 - Whole-PC searches skip network drives and discs, and Windows' own protected folders unless you show those.
+- Phones have only been tested with a USB drive standing in for one, not with a real phone yet. If yours doesn't work, [open an issue](../../issues/new/choose) and say which one it is.
+- Files are copied to and from a phone, never moved. Search doesn't look inside a phone's folders, and dragging from a phone only works within bloodyfiles.
 - It doesn't replace File Explorer as the default. Both work side by side.
 - Windows 10 and setups with several monitors haven't been tested.
 
