@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 (2027-01-01)
+
+- Icon view, in two sizes, with thumbnails of pictures, videos and anything else Windows has one for. Switch with the new View button, Ctrl and the mouse wheel, or Ctrl+Shift+2, 3 and 6. Every folder remembers its view, and a new setting picks the one they start with
+- Search inside files: text and code, Word, Excel and PowerPoint, OpenDocument and e-books. Turn it on with "Look inside files too" in the menu beside the search box, or in Settings. The preview opens at the line that was found
+- Fixed an empty box covering a name that's cut off, where its tip with the whole name should be. Tips in the list are dark in the dark themes now
+
 ## 0.7.0 (2026-12-31)
 
 - Android phones show up in the sidebar when you plug them in, under their own name, and leave when you unplug them. Look through their folders, copy files both ways, rename, delete and make folders ([#1](https://github.com/yearsofabuse/bloodyfiles/issues/1))

@@ -1,7 +1,7 @@
 /// bloodyfiles: a small, native Windows file explorer.
 Package {
     name: "bloodyfiles"
-    version: "0.7.0"
+    version: "0.8.0"
     entry: "bloodyfiles.main"
     windows: Windows { icon: "bloodyfiles.ico", product: "bloodyfiles", description: "bloodyfiles file explorer" }
     ffi: .Some { value: Ffi {
@@ -41,6 +41,7 @@ Package {
             "CreateFileW",
             "CreateFontW",
             "CreateJobObjectW",
+            "CreateMutexW",
             "CreatePipe",
             "CreatePopupMenu",
             "CreateProcessW",
@@ -120,6 +121,7 @@ Package {
             "GetWindowRect",
             "GetWindowTextW",
             "GetWindowThreadProcessId",
+            "GetWindowsDirectoryW",
             "GlobalAlloc",
             "GlobalFree",
             "GlobalLock",
@@ -149,6 +151,7 @@ Package {
             "MoveFileExW",
             "MsgWaitForMultipleObjects",
             "MsgWaitForMultipleObjectsEx",
+            "MultiByteToWideChar",
             "OleFlushClipboard",
             "OleInitialize",
             "OleIsCurrentClipboard",
@@ -173,6 +176,7 @@ Package {
             "RegisterDragDrop",
             "ReleaseCapture",
             "ReleaseDC",
+            "ReleaseMutex",
             "ReleaseStgMedium",
             "RemoveDirectoryW",
             "SHBindToObject",
@@ -188,6 +192,7 @@ Package {
             "SHParseDisplayName",
             "SHQueryRecycleBinW",
             "SHSetInstanceExplorer",
+            "SHSimpleIDListFromPath",
             "ScreenToClient",
             "SelectObject",
             "SendMessageW",
@@ -198,10 +203,12 @@ Package {
             "SetCursor",
             "SetDCBrushColor",
             "SetFileAttributesW",
+            "SetFilePointerEx",
             "SetFocus",
             "SetForegroundWindow",
             "SetHandleInformation",
             "SetInformationJobObject",
+            "SetLastError",
             "SetLayeredWindowAttributes",
             "SetMenuInfo",
             "SetStretchBltMode",
@@ -242,6 +249,7 @@ Package {
             "scr",
             "share",
             "thumb",
+            "tiles",
             "unbin",
             "url",
         ]

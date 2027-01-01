@@ -1,0 +1,563 @@
+/// The icon view: pictures in a grid. Windows' list control still does the scrolling, selecting and
+/// keyboard work, and each file's tile is drawn here. Helpers fetch the pictures, so no decoder ever
+/// loads into the window, and only those near the part in sight are kept.
+namespace bloodyfiles
+
+pub const VIEW_LIST: i32 = 0
+pub const VIEW_ICONS: i32 = 1
+pub const VIEW_LARGE: i32 = 2
+
+/// A tile was drawn without its picture.
+pub const WM_TILES: u32 = 0x800D
+/// A helper is done. wparam is its batch's number, lparam how many pictures it got to.
+pub const WM_TILES_DONE: u32 = 0x800E
+/// Ctrl and the wheel. wparam is how far it turned.
+pub const WM_ZOOM: u32 = 0x800F
+
+/// Marks a message that carries a tile's picture. The batch's number and the picture's place in it
+/// are below this.
+pub const TILE_PICTURE: u64 = 0x711E_0000_0000_0000
+/// The window's answer to a picture when nobody is waiting for the rest.
+pub const ENOUGH: i64 = 2
+
+const MOST_HELPERS: u64 = 2
+const MOST_IN_BATCH: u64 = 120
+
+// The parts of a tile, from top to bottom: a gap, the picture, a gap, two lines of name, a gap.
+const TILE_TOP: i32 = 12
+const TILE_GAP: i32 = 6
+const TILE_NAME: i32 = 40
+const TILE_BOTTOM: i32 = 8
+
+/// A picture on a tile. Without a bitmap, the file has none of its own. A `solid` one can't be seen through.
+@derive(Copy)
+pub struct Picture { bitmap: u64 = 0, width: i32 = 0, height: i32 = 0, solid: bool = false, stamp: u64 = 0, row: u64 = 0 }
+
+/// A picture to get, and how: `t` is a thumbnail, `c` one that Windows has already made, `i` the file's own
+/// icon, `k` the icon of its kind, and `f` the one all folders have.
+pub struct Want { key: str, how: str, path: str, stamp: u64, row: u64 }
+
+/// What one helper was asked for, and how much of it has come.
+pub struct Batch { id: u64, process: u64, since: u64, came: u64, wants: Vec<Want> }
+
+pub struct Pictures {
+    /// By the file's name, or its full path in a search. A kind's start with `|`, as no name does.
+    all: Map<str, Picture>
+    bytes: u64
+    wants: Vec<Want>
+    /// `WM_TILES` is on its way.
+    asked: bool
+    /// Tiles are waiting, but every helper is busy.
+    starved: bool
+    batches: Vec<Batch>
+    made: u64
+    /// Whether Windows can make thumbnails of a kind: 0 if not, 1 for photos, and 2 for the rest.
+    thumbs: Map<str, i32>
+}
+
+pub fn Pictures.none() -> Pictures { Pictures { all: Map.new(), bytes: 0, wants: [], asked: false, starved: false, batches: [], made: 0, thumbs: Map.new() } }
+
+/// How wide and tall a picture can be.
+pub fn Ui.picture(ui: Ui) -> i32 { ui.px(if ui.view == VIEW_LARGE { 128 } else { 64 }) }
+
+/// How much room each file gets in a list this wide. They share all of it, but for a strip at the side
+/// to click beside the files.
+pub fn Ui.tile_in(ui: Ui, width: i32) -> Point {
+    let least = ui.picture() + ui.px(if ui.view == VIEW_LARGE { 36 } else { 48 })
+    let room = larger(width - ui.px(10), least)
+    Point { x: room / (room / least), y: ui.picture() + ui.px(TILE_TOP + TILE_GAP + TILE_NAME + TILE_BOTTOM) }
+}
+
+/// Where a tile's background, picture and name go.
+fn tile_parts(ui: Ui, tile: Rect) -> (Rect, Rect, Rect) {
+    let back = tile.inset(ui.px(3), ui.px(2))
+    let top = tile.top + ui.px(TILE_TOP)
+    let picture = Rect { top, bottom: top + ui.picture(), ..back }
+    let name = Rect { left: back.left + ui.px(5), top: picture.bottom + ui.px(TILE_GAP), right: back.right - ui.px(5), bottom: picture.bottom + ui.px(TILE_GAP + TILE_NAME) };
+    (back, picture, name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Switching
+// ---------------------------------------------------------------------------------------------
+
+/// The view a folder was last shown in, or the one Settings says.
+pub fn App.view_for(a: App, path: str) -> i32 {
+    if !a.ui.prefs.on(P_SAME_SORT) {
+        for s in a.seen { if std.text.eq_ignore_ascii_case(s.path, path) { return s.view } }
+    }
+    a.ui.prefs.get(P_VIEW)
+}
+
+/// Puts the list in the view that the tab in front wants.
+fn fit_view(h: u64) needs { Win } {
+    let (was, now) = std.hot.try_with_box_mut<App, (i32, i32)>(state_of(h), { a =>
+        let old = a.ui.view
+        a.ui.view = a.tabs[a.current].view
+        if a.ui.view != old { a.drop_pictures(true) };
+        (old, a.ui.view)
+    }) ?? (0, 0)
+    if was == now { return }
+    let ui = ui_of(h)
+    let icons = now != VIEW_LIST
+    if icons { make_tiles(h) }
+    // LVM_SETVIEW
+    let _ = Win.send_message(ui.list, 0x108E, if icons { 0 } else { 1 }, 0)
+    // LVS_EX_HIDELABELS makes the whole tile count as the file, and LVS_EX_INFOTIP asks for a tip on each.
+    // In a list, they'd only keep away the tip for a name that's cut off.
+    let _ = Win.send_message(ui.list, 0x1036, 0x2_0400, (if icons { 0x2_0000 } else { 0 }) | (if icons && ui.prefs.on(P_TIPS) { 0x400 } else { 0 }))
+}
+
+/// Gives the list empty images as tall as a tile, which is what sets the tiles' height.
+fn make_tiles(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    if ui.view == VIEW_LIST { return }
+    // SYSICONINDEX and LARGEICON, for tiles whose picture is still coming.
+    let info = ShFileInfoW {}
+    let large = Win.sh_get_file_info(wide("folder"), ATTR_DIR, mut info, 696, 0x4010)
+    // The list adds 4 pixels of its own.
+    let images = Win.image_list_create(2, ui.tile_in(0).y - 4, 0, 1, 1)
+    let _ = Win.send_message(ui.list, LVM_SETIMAGELIST, 0, images.to_i64())
+    if ui.tiles != 0 { let _ = Win.image_list_destroy(ui.tiles) }
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.ui.tiles = images
+        a.ui.large_icons = large
+        a.ui.tile = Point {}
+        true
+    })
+}
+
+/// Spreads the tiles over the width there is now.
+fn fit_tiles(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    let tile = ui.tile_in(client(ui.list).right)
+    if tile.x == ui.tile.x && tile.y == ui.tile.y { return }
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.ui.tile = tile
+        true
+    })
+    // LVM_SETICONSPACING
+    let _ = Win.send_message(ui.list, 0x1035, 0, (tile.y.to_i64() << 16) | tile.x.to_i64())
+    redraw(ui.list)
+}
+
+/// The first row in sight, or -1.
+fn top_row(ui: Ui) -> i64 needs { Win } {
+    // LVM_GETTOPINDEX, which knows nothing of icons.
+    if ui.view == VIEW_LIST { return Win.send_message(ui.list, 0x1027, 0, 0) }
+    let t = HitTest { x: ui.tile.x / 2, y: ui.px(20) }
+    Win.send_hit(ui.list, LVM_HITTEST, 0, mut t)
+}
+
+fn row_top(ui: Ui, row: i64) -> i32 needs { Win } {
+    let r = Rect {}
+    if row >= 0 { let _ = Win.send_rect(ui.list, LVM_GETITEMRECT, row.to_u64(), mut r) }
+    r.top
+}
+
+/// LVM_SCROLL, in pixels.
+fn scroll_by(ui: Ui, down: i32) needs { Win } { if down != 0 { let _ = Win.send_message(ui.list, 0x1014, 0, down.to_i64()) } }
+
+/// Shows the files another way, here and whenever this folder is opened again.
+fn set_view(h: u64, view: i32) needs { Win, std.Unsafe, std.sys.Fs } {
+    if ui_of(h).page { return }
+    let (path, same, changed) = std.hot.try_with_box_mut<App, (str, bool, bool)>(state_of(h), { a =>
+        let i = a.current
+        let differs = a.tabs[i].view != view
+        a.tabs[i].view = view
+        let everywhere = a.ui.prefs.on(P_SAME_SORT)
+        if everywhere { a.ui.prefs.v[P_VIEW] = view };
+        (a.tabs[i].path.clone(), everywhere, differs)
+    }) ?? ("", false, false)
+    if !changed { return }
+    fit_view(h)
+    rearrange(h)
+    redraw(h)
+    if same {
+        save_prefs(h)
+        return
+    }
+    if is_search(path) { return }
+    let s = load_settings()
+    s.remember_view(path, view)
+    save_settings(s)
+    let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
+        a.seen = s.seen.clone()
+        true
+    })
+}
+
+/// The left and right keys at the end of a row of tiles go on in the next one. Windows would stop there.
+fn step_over(h: u64, right: bool) -> bool needs { Win } {
+    let ui = ui_of(h)
+    let row = Win.send_message(ui.list, LVM_GETNEXTITEM, std.u64.MAX, 1)
+    let next = if right { row + 1 } else { row - 1 }
+    // LVM_GETITEMCOUNT
+    if ui.view == VIEW_LIST || row < 0 || next < 0 || next >= Win.send_message(ui.list, 0x1004, 0, 0) { return false }
+    if row_top(ui, row) == row_top(ui, next) { return false }
+    set_state(ui.list, -1, 0, 2)
+    set_state(ui.list, next, 3, 3)
+    focus_on(ui.list, next.to_u64())
+    true
+}
+
+fn view_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let view = std.hot.try_with_box<App, i32>(state_of(h), { a => a.tabs[a.current].view }) ?? 0
+    let items: Vec<(i32, str)> = [(CMD_VIEW_LIST, "&List\tCtrl+Shift+6"), (CMD_VIEW_LIST + 1, "&Icons\tCtrl+Shift+3"), (CMD_VIEW_LIST + 2, "L&arge icons\tCtrl+Shift+2")]
+    run_command(h, show_menu(h, items, [CMD_VIEW_LIST + view], .Tool(CMD_VIEW)))
+}
+
+/// Ctrl and the wheel: bigger or smaller. Touchpads send many small turns, which add up.
+fn on_zoom(h: u64, turn: i32) needs { Win, std.Unsafe, std.sys.Fs } {
+    let view = std.hot.try_with_box_mut<App, i32>(state_of(h), { a =>
+        a.zoomed = if (a.zoomed > 0) == (turn > 0) { a.zoomed + turn } else { turn }
+        if a.zoomed < 120 && a.zoomed > -120 { return -1 }
+        let to = a.tabs[a.current].view + (if a.zoomed > 0 { 1 } else { -1 })
+        a.zoomed = 0
+        to
+    }) ?? -1
+    if view >= VIEW_LIST && view <= VIEW_LARGE { set_view(h, view) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+fn draw_tile(h: u64, d: NmCustomDraw) needs { Win, Gfx, std.Unsafe } {
+    let ui = ui_of(h)
+    let row = d.item
+    // Messages first: the state can't be taken while the list might call back.
+    let area = Rect {}
+    if Win.send_rect(ui.list, LVM_GETITEMRECT, row, mut area) == 0 || area.is_empty() { return }
+    let state = Win.send_message(ui.list, LVM_GETITEMSTATE, row, 3)
+    let .Some(a) = take(h) else { return }
+    let s = skin_of(ui)
+    let v = Canvas.open(d.hdc, area, ui.theme)
+    v.clear(area, s.card)
+    let (back, place, line) = tile_parts(ui, area)
+    if a.listing.entry_at(row) is .Some(e) {
+        let entry = a.listing.entries[e]
+        let focused = (state & 1) != 0
+        if a.drop == Drop.Row(row) {
+            v.shape(back, ui.round(8), s.select, s.accent)
+        } else if (state & 2) != 0 {
+            v.shape(back, ui.round(8), s.select, if focused { s.active_edge } else { 0 })
+        } else if row.to_i64() == ui.hot_row {
+            v.shape(back, ui.round(8), s.hover, 0)
+        }
+        let name = a.listing.name(e)
+        let key = kind_key(name, entry.is_dir())
+        learn_kind(mut a, key)
+        let small: i32 = match a.kinds.get_view(key) {
+            .Some(k) => k.icon
+            .None => 0
+        }
+        let (picture, thumb) = a.picture_of(e, key, row)
+        if picture.bitmap == 0 {
+            v.icon_from(ui, ui.large_icons, small, ui.px(32), place)
+        } else {
+            let w = smaller(picture.width, place.width())
+            let t = smaller(picture.height, place.height())
+            let spot = place.middle(w, t)
+            v.picture(picture.bitmap, picture.width, picture.height, spot)
+            // White pictures would have no edge on white, nor black ones on black.
+            if thumb != 0 && picture.solid { v.shape(spot, 0, 0, s.card_edge) }
+            // What a video or a document opens with, in its corner.
+            if thumb == 2 {
+                let side = ui.px(22)
+                let corner = Rect { left: spot.right - side, top: spot.bottom - side, right: spot.right, bottom: spot.bottom }
+                v.icon(ui, small, corner)
+            }
+        }
+        let hidden = (entry.attrs & ATTR_HIDDEN) != 0
+        v.lines(ui.font, ui.shown_name(name, entry.is_dir()), line, if hidden { s.dim } else { s.text }, DT_CENTER)
+    }
+    v.close()
+    put(h, move a)
+}
+
+/// What to draw for a file: its own picture if it has one, or its kind's. Also says whether it's a thumbnail, as
+/// `Pictures.thumbs` does. What's missing is asked for, and drawn when it's there.
+fn App.picture_of(mut a: App, e: u64, key: str, row: u64) -> (Picture, i32) needs { Win } {
+    let entry = a.listing.entries[e]
+    let thumb: i32 = 0
+    let how = ""
+    // From a phone, each would take a whole copy of the file.
+    if !a.ui.phone {
+        let own = match a.kinds.get_view(key) {
+            .Some(k) => k.own_icon
+            .None => false
+        }
+        if entry.is_dir() {
+            // Folders with an icon of their own are marked read-only or system.
+            if (entry.attrs & 0x5) != 0 { how = "i" }
+        } else if own {
+            how = "i"
+        } else {
+            thumb = a.thumbs_of(key)
+            // Making one of a file that's only in the cloud would download it.
+            if thumb != 0 { how = if (entry.attrs & 0x40_1000) != 0 { "c" } else { "t" } }
+        }
+    }
+    if !how.is_empty() {
+        let id = a.listing.key(e)
+        let stamp = entry.mtime ^ (entry.size << 20)
+        if a.pictures.all.lookup(id) is .Some(p) {
+            if p.row != row { let _ = a.pictures.all.insert(id.clone(), Picture { row, ..p }) }
+            if p.stamp != stamp { a.want(Want { key: id, how, path: a.listing.full(e), stamp, row }) }
+            if p.bitmap != 0 { return (p, thumb) }
+        } else {
+            a.want(Want { key: id, how, path: a.listing.full(e), stamp, row })
+        }
+    }
+    let kind = "|$key"
+    if a.pictures.all.lookup(kind) is .Some(p) { return (p, 0) }
+    a.want(Want { key: kind, how: if entry.is_dir() { "f" } else { "k" }, path: if key.is_empty() { "C:\\file" } else { "C:\\file.$key" }, stamp: 0, row });
+    (Picture {}, 0)
+}
+
+/// Whether Windows can make thumbnails of this kind of file, asked once for each.
+fn App.thumbs_of(mut a: App, key: str) -> i32 needs { Win } {
+    if a.pictures.thumbs.lookup(key) is .Some(known) { return known }
+    let buf: Vec<u16> = Vec.filled(64, 0)
+    let n: u32 = 64
+    // ASSOCSTR_SHELLEXTENSION, for the kind's IThumbnailProvider
+    let none = key.is_empty() || Win.assoc_handler(0, 16, wide(".$key"), wide("{E357FCCD-A995-4576-B01F-234630154E96}"), mut buf, mut n) != 0
+    let kind: i32 = if none { 0 } else if std.text.eq_ignore_ascii_case(from_wide(buf), "{C7657C4A-9F68-40FA-A4DF-96BC08EB3551}") { 1 } else { 2 }
+    a.pictures.thumbs.insert(key.clone(), kind)
+    kind
+}
+
+fn App.want(mut a: App, move w: Want) needs { Win } {
+    if a.pictures.wants.len() < 1000 { a.pictures.wants.push(move w) }
+    if a.pictures.asked { return }
+    a.pictures.asked = true
+    let _ = Win.post_message(a.ui.main, WM_TILES, 0, 0)
+}
+
+/// The tip for a tile: the whole name, and what the columns would say.
+fn on_tile_tip(h: u64, l: i64) needs { Win, std.Unsafe } {
+    let tip = std.ffi.Ptr.from_raw<NmInfoTip>(l.to_u64()).read()
+    if tip.item < 0 || tip.text.is_null() || tip.text_max <= 0 { return }
+    let .Some(a) = take(h) else { return }
+    let text = ""
+    if a.listing.entry_at(tip.item.to_u64()) is .Some(e) {
+        let entry = a.listing.entries[e]
+        let name = a.listing.name(e)
+        let key = kind_key(name, entry.is_dir())
+        learn_kind(mut a, key)
+        text = name.clone()
+        if a.kinds.get_view(key) is .Some(k) { text.push("\n${k.label}") }
+        if !entry.is_dir() || a.ui.bin { text.push(", ${a.ui.size(entry.size)}") }
+        text.push("\n${format_time(entry.mtime, a.ui.prefs.get(P_DATES) == 2)}")
+        if a.ui.has_folders() { text.push("\n${a.listing.place(e)}") }
+    }
+    put(h, move a)
+    put_text(LvItemW { text: tip.text, text_max: tip.text_max }, std.utf16.utf8_to_utf16(text))
+}
+
+/// Puts the box for a new name over the name on its tile. Windows would put it below.
+fn place_name(h: u64) needs { Win } {
+    let ui = ui_of(h)
+    if ui.view == VIEW_LIST { return }
+    let edit = Win.send_message(ui.list, LVM_GETEDITCONTROL, 0, 0).to_u64()
+    let row = Win.send_message(ui.list, LVM_GETNEXTITEM, std.u64.MAX, 1)
+    if edit == 0 || row < 0 { return }
+    let tile = Rect {}
+    let box = Rect {}
+    let _ = Win.send_rect(ui.list, LVM_GETITEMRECT, row.to_u64(), mut tile)
+    let _ = Win.get_window_rect(edit, mut box)
+    let (_, _, name) = tile_parts(ui, tile)
+    let _ = Win.set_window_pos(edit, 0, name.left - 2, name.top - 2, name.width() + 4, larger(box.height(), ui.px(22)), 0x14)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Getting the pictures
+// ---------------------------------------------------------------------------------------------
+
+/// Hands what the tiles are waiting for to helpers.
+fn on_tiles_wanted(h: u64) needs { Win, std.sys.Fs } {
+    let .Some(a) = take(h) else { return }
+    a.pictures.asked = false
+    let wants = std.mem.take(mut a.pictures.wants)
+    let free = MOST_HELPERS - a.pictures.batches.len()
+    let size = a.ui.picture()
+    let fresh: Vec<Want> = []
+    if a.ui.view != VIEW_LIST {
+        let coming: Set<str> = Set.new()
+        for b in a.pictures.batches { for w in b.wants { let _ = coming.insert(w.key.clone()) } }
+        for w in move wants {
+            if coming.contains(w.key) { continue }
+            let _ = coming.insert(w.key.clone())
+            fresh.push(move w)
+        }
+    }
+    // Only a helper that's done clears this, with a redraw that asks again for whatever is missing.
+    if fresh.len() > MOST_IN_BATCH * free { a.pictures.starved = true }
+    let first = a.pictures.made + 1
+    // A few aren't worth a second helper.
+    let parts: u64 = if fresh.len() == 0 { 0 } else if fresh.len() < 10 { smaller(free.to_i32(), 1).to_u64() } else { free }
+    a.pictures.made += parts
+    put(h, move a)
+    let batches: Vec<Batch> = []
+    for i in 0..parts { batches.push(Batch { id: first + i, process: 0, since: Win.get_tick_count(), came: 0, wants: [] }) }
+    let i: u64 = 0
+    for w in move fresh {
+        if parts > 0 && batches[i % parts].wants.len() < MOST_IN_BATCH { batches[i % parts].wants.push(move w) }
+        i += 1
+    }
+    for b in move batches {
+        let batch = move b
+        let paths: Vec<str> = []
+        for w in batch.wants { paths.push("${w.how}${w.path}") }
+        let id = batch.id
+        let n = batch.wants.len()
+        batch.process = start_helper(h, Job { verb: "tiles", arg: "$id|$size|$h", paths: move paths }, "-$id")
+        let started = batch.process != 0
+        let .Some(c) = take(h) else { return }
+        c.pictures.batches.push(move batch)
+        put(h, move c)
+        // Without a helper, the icons stay small.
+        if !started { finish_batch(h, id, n) }
+    }
+    let _ = Win.set_timer(h, TIMER_TILES, 1000, 0)
+}
+
+/// Takes in one picture, or the news that there isn't one. Answers whether to go on.
+fn on_tile(h: u64, l: i64, id: u64) -> i64 needs { Win, Gfx, std.Unsafe } {
+    let i = id & 0xFFFF
+    let got = picture_in(l, id)
+    let .Some(a) = take(h) else { return ENOUGH }
+    let .Some(b) = a.batch_of((id >> 16) & 0xFFFF_FFFF) else {
+        put(h, move a)
+        if got is .Some(g) { let _ = Win.delete_object(g.0) }
+        return ENOUGH
+    }
+    if i >= a.pictures.batches[b].wants.len() {
+        put(h, move a)
+        if got is .Some(g) { let _ = Win.delete_object(g.0) }
+        return ENOUGH
+    }
+    a.pictures.batches[b].came = i + 1
+    a.pictures.batches[b].since = Win.get_tick_count()
+    let row = a.pictures.batches[b].wants[i].row
+    let key = a.pictures.batches[b].wants[i].key.clone()
+    let kind = key.starts_with("|")
+    let p = Picture { stamp: a.pictures.batches[b].wants[i].stamp, row }
+    if got is .Some(g) { p = Picture { bitmap: g.0, width: g.1.x, height: g.1.y, solid: has_corners(l), ..p } }
+    a.keep_picture(key, p)
+    let starved = a.pictures.starved
+    let ui = a.ui
+    put(h, move a)
+    let tile = Rect {}
+    let _ = Win.send_rect(ui.list, LVM_GETITEMRECT, row, mut tile)
+    let seen = overlaps(tile, client(ui.list))
+    // Every file of its kind is waiting for the same picture.
+    if kind { redraw(ui.list) } else if seen { let _ = Win.send_message(ui.list, LVM_REDRAWITEMS, row, row.to_i64()) }
+    if starved && !seen && !kind { ENOUGH } else { 1 }
+}
+
+/// Whether the picture in a message, which `picture_in` has checked, is solid at its four corners.
+fn has_corners(l: i64) -> bool needs { std.Unsafe } {
+    let d = std.ffi.Ptr.from_raw<CopyData>(l.to_u64()).read()
+    let w = d.data.read_at(0).to_u64()
+    let n = w * d.data.read_at(1).to_u64()
+    (d.data.read_at(2) & d.data.read_at(1 + w) & d.data.read_at(2 + n - w) & d.data.read_at(1 + n)) >> 24 == 255
+}
+
+fn App.batch_of(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.pictures.batches.len() { if a.pictures.batches[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn App.keep_picture(mut a: App, key: str, p: Picture) needs { Win } {
+    if a.pictures.all.replace(key.clone(), p) is .Some(old) {
+        if old.bitmap != 0 { let _ = Win.delete_object(old.bitmap) }
+        a.pictures.bytes -= (old.width * old.height * 4).to_u64()
+    }
+    a.pictures.bytes += (p.width * p.height * 4).to_u64()
+    // About three screens' worth. Those farthest from what's in sight go first.
+    let l = a.layout().list
+    let most = larger(l.width() * l.height(), 1).to_u64() * 6
+    if a.pictures.all.len() > 5000 { a.drop_pictures(false) }
+    if a.pictures.bytes <= most { return }
+    let tile = a.ui.tile
+    let columns = larger(l.width() / larger(tile.x, 1), 1).to_i64()
+    let middle = (a.scroll.pos + l.height() / 2).to_i64() / larger(tile.y, 1).to_i64() * columns
+    while a.pictures.bytes > most {
+        let far: i64 = -1
+        let gone = ""
+        a.pictures.all.for_each({ k, one =>
+            let away = std.i64.abs(one.row.to_i64() - middle)
+            if one.bitmap != 0 && away > far && !k.starts_with("|") {
+                far = away
+                gone = k.clone()
+            }
+        })
+        if far < 0 { return }
+        if a.pictures.all.lookup(gone) is .Some(one) {
+            let _ = Win.delete_object(one.bitmap)
+            a.pictures.bytes -= (one.width * one.height * 4).to_u64()
+        }
+        a.pictures.all.retain({ k, _ => k != gone })
+    }
+}
+
+/// Frees the pictures of the files shown, and with `all` those of every kind too. Helpers that are still
+/// looking stop at their next answer.
+fn App.drop_pictures(mut a: App, all: bool) needs { Win } {
+    let bytes: u64 = 0
+    a.pictures.all.retain({ k, p =>
+        if !all && k.starts_with("|") {
+            bytes += (p.width * p.height * 4).to_u64()
+            return true
+        }
+        if p.bitmap != 0 { let _ = Win.delete_object(p.bitmap) }
+        false
+    })
+    a.pictures.bytes = bytes
+    for b in a.pictures.batches { if b.process != 0 { let _ = Win.close_handle(b.process) } }
+    a.pictures.batches.clear()
+    a.pictures.wants.clear()
+    a.pictures.starved = false
+}
+
+/// A helper is done, and got through the first `tried`. What didn't come by now never will.
+fn finish_batch(h: u64, id: u64, tried: u64) needs { Win } {
+    let .Some(a) = take(h) else { return }
+    let .Some(i) = a.batch_of(id) else {
+        put(h, move a)
+        return
+    }
+    let .Ok(b) = try a.pictures.batches.remove(i) else {
+        put(h, move a)
+        return
+    }
+    if b.process != 0 { let _ = Win.close_handle(b.process) }
+    for n in b.came..(if tried < b.wants.len() { tried } else { b.wants.len() }) {
+        a.keep_picture(b.wants[n].key, Picture { stamp: b.wants[n].stamp, row: b.wants[n].row })
+    }
+    let list = a.ui.list
+    // Anything still without a picture asks again when it's drawn.
+    let again = a.pictures.starved || tried < b.wants.len()
+    a.pictures.starved = false
+    put(h, move a)
+    if again { redraw(list) }
+}
+
+/// Now and then: a helper that crashed never says it's done, and one that hangs is ended. Either
+/// way, the file it was at is to blame, and isn't tried again.
+fn check_helpers(h: u64) needs { Win } {
+    let now = Win.get_tick_count()
+    let over: Vec<(u64, u64)> = []
+    let left = std.hot.try_with_box<App, u64>(state_of(h), { a =>
+        for b in a.pictures.batches {
+            let stuck = now - b.since > 20_000
+            if stuck { let _ = Win.terminate_process(b.process, 1) }
+            if stuck || Win.wait_one(b.process, 0) == 0 { over.push((b.id, b.came + 1)) }
+        }
+        a.pictures.batches.len()
+    }) ?? 0
+    for o in over { finish_batch(h, o.0, o.1) }
+    if left > over.len() { let _ = Win.set_timer(h, TIMER_TILES, 1000, 0) }
+}

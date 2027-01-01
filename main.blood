@@ -15,7 +15,7 @@ pub fn main() -> u8 {
             let code = run_job(job, prefs.get(P_TERMINAL))
             let window = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
             // A preview or a picked folder changes no files, so there's nothing to refresh.
-            if window != 0 && job.verb != "thumb" && job.verb != "pick" && job.verb != "share" { let _ = Win.post_message(window, WM_JOB_DONE, 0, 0) }
+            if window != 0 && job.verb != "thumb" && job.verb != "tiles" && job.verb != "pick" && job.verb != "share" { let _ = Win.post_message(window, WM_JOB_DONE, 0, 0) }
             return code
         }
         if args.len() >= 2 && args[0] == "--phone" {

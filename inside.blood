@@ -1,0 +1,573 @@
+/// Looking for words inside files: in text of any kind, and in Office, OpenDocument and e-book files,
+/// which are zip files with their text in XML. Nothing is kept between searches, so there's no index
+/// to build or to take up room. PDFs and the old .doc and .xls are only found by name.
+namespace bloodyfiles
+
+/// How much is read at once. Each thread has this much room, however large a file is.
+const CHUNK: u64 = 65_536
+/// How far before a found word its preview may start.
+const REACH: u64 = 300
+/// An Office file's parts are unpacked in memory. Past these sizes, the rest of a part is left out.
+const MOST_PACKED: u64 = 16_777_216
+const MOST_TEXT: u64 = 33_554_432
+/// Parts above this take turns, so that a folder full of huge ones doesn't fill the memory.
+const BIG_PART: u64 = 2_097_152
+
+/// A word to look for in text, in lower case.
+pub struct Needle {
+    units: Vec<u16>
+    /// The same in UTF-8, if that's all plain letters. Files can then be searched as they are.
+    bytes: Vec<u8>
+}
+
+/// What a thread needs to read files, made once for all of them.
+struct Reader {
+    needles: Vec<Needle>
+    /// Which of them this file still lacks.
+    missing: Vec<u64>
+    /// How much of a chunk is read again with the next, as a word can be cut in two between them.
+    overlap: u64
+    buf: Vec<u8>
+    units: Vec<u16>
+    packed: Vec<u8>
+    text: Vec<u8>
+    tables: std.compress.deflate.InflateScratch
+    /// Whether any word has more than plain letters, so that the files' encoding matters.
+    decodes: bool
+}
+
+@derive(Copy)
+enum Inside { Nothing, Text, Zip }
+
+/// The words that can be inside a file. Those with a `*` or `?` are only about its name.
+fn Reader.for_words(words: Vec<Word>) -> Reader {
+    let needles: Vec<Needle> = []
+    let longest: u64 = 0
+    let decodes = false
+    for w in words {
+        let plain = true
+        for u in w.units { if u >= 128 { plain = false } }
+        let bytes: Vec<u8> = []
+        if plain { for u in w.units { bytes.push(u.to_u8()) } } else if !w.wild { decodes = true }
+        needles.push(Needle { units: w.units.clone(), bytes: move bytes })
+        longest = larger_u64(longest, w.units.len())
+    }
+    // A letter takes up to three bytes.
+    let overlap = longest * 3
+    Reader { needles: move needles, missing: [], overlap, buf: [], units: [], packed: [], text: [], tables: std.compress.deflate.InflateScratch.new(), decodes }
+}
+
+fn larger_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Whether a file that doesn't fit by its name alone has the missing words inside. Its name, in lower
+/// case, is the first `n` units of `t.fold`.
+fn Hunt.has_inside(mut t: Hunt, dir: str, data: FindData, n: u64) -> bool needs { Win } {
+    t.reader.missing.clear()
+    for i in 0..t.words.len() {
+        if t.words[i].wild {
+            if !fits_pattern(t.fold, 0, n, t.words[i].units) { return false }
+        } else if !contains_units(t.fold, 0, n, t.words[i].units) {
+            t.reader.missing.push(i)
+        }
+    }
+    let size = (data.size_hi.to_u64() << 32) | data.size_lo.to_u64()
+    // Files that are only in the cloud would all be downloaded, and links lead somewhere else.
+    if size == 0 || (data.attrs & 0x0044_1000) != 0 || is_link(data.attrs, data.reserved0) { return false }
+    let kind = inside_of(ending_of(t.fold, n))
+    if kind is .Nothing { return false }
+    // GENERIC_READ, sharing everything, from start to end.
+    let file = Win.create_file(wide_path(join_path(dir, from_wide(data.name))), 0x8000_0000, 7, 0, 3, 0x0800_0000, 0)
+    if file == std.u64.MAX { return false }
+    defer { let _ = Win.close_handle(file) }
+    if kind is .Zip { t.search_zip(file, size) } else { t.search_text(file) }
+}
+
+/// A name's extension, or nothing.
+fn ending_of(fold: [u16], n: u64) -> str {
+    let at = n
+    while at > 0 && n - at < 12 && fold[at - 1] != '.' { at -= 1 }
+    if at == 0 || fold[at - 1] != '.' { return "" }
+    std.utf16.utf16_to_utf8_lossy(fold[at..n])
+}
+
+/// What can be searched in a file with this extension. Most files without any text would be given up
+/// on after the first look. Knowing the usual ones saves opening them.
+fn inside_of(ext: str) -> Inside {
+    match ext {
+        "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "xltx" | "pptx" | "pptm" | "ppsx" | "potx" | "odt" | "ods" | "odp" | "epub" => .Zip
+        "exe" | "dll" | "sys" | "msi" | "cab" | "pdb" | "lib" | "obj" | "o" | "mui" | "ocx" | "so" | "class" | "pyc" | "wasm" => .Nothing
+        "zip" | "7z" | "rar" | "gz" | "xz" | "bz2" | "zst" | "jar" | "apk" | "iso" | "img" | "vhd" | "vhdx" | "pak" | "nupkg" => .Nothing
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "heic" | "avif" | "tif" | "tiff" | "psd" | "raw" | "cr2" | "nef" => .Nothing
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "aac" | "wma" | "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" => .Nothing
+        "pdf" | "doc" | "xls" | "ppt" | "ttf" | "otf" | "woff" | "woff2" | "db" | "sqlite" | "blend" | "bin" | "dat" | "lnk" => .Nothing
+        _ => .Text
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+/// Reads a text file piece by piece until it has everything, or ends.
+fn Hunt.search_text(mut t: Hunt, file: u64) -> bool needs { Win } {
+    if t.reader.buf.len() == 0 { t.reader.buf = Vec.filled(CHUNK + t.reader.overlap, 0) }
+    let kept: u64 = 0
+    let first = true
+    // 1 and 2 for UTF-16, with the low or the high byte first. The code page is for the rest.
+    let wide_kind = 0
+    let page: u32 = 65001
+    loop {
+        let got: u32 = 0
+        if Win.read_file(file, mut t.reader.buf[kept..], CHUNK.to_u32(), mut got, 0) == 0 || got == 0 { return false }
+        let n = kept + got.to_u64()
+        if first {
+            wide_kind = utf16_kind(t.reader.buf[0..n])
+            // No text has a zero in it.
+            if wide_kind == 0 && std.bytes.find_byte(t.reader.buf, 0, n, 0) < n { return false }
+            if wide_kind == 0 && t.reader.decodes && !is_utf8(t.reader.buf[0..n]) { page = old_page() }
+        }
+        first = false
+        if wide_kind != 0 {
+            t.reader.units.clear()
+            let i: u64 = 0
+            while i + 1 < n {
+                let low = t.reader.buf[i].to_u16()
+                let high = t.reader.buf[i + 1].to_u16()
+                t.reader.units.push(if wide_kind == 1 { low | (high << 8) } else { high | (low << 8) })
+                i += 2
+            }
+            let len = t.reader.units.len().to_u32()
+            if len > 0 { let _ = Win.char_lower_buff(mut t.reader.units, len) }
+            t.reader.find_in_units()
+        } else {
+            t.reader.find_in_bytes(0, n, page)
+        }
+        if t.reader.missing.len() == 0 { return true }
+        // The end goes to the front, to be searched together with what follows. In UTF-16 it has to
+        // start on a whole letter.
+        kept = if n < t.reader.overlap { n } else { t.reader.overlap }
+        if wide_kind != 0 && (n - kept) % 2 == 1 { kept -= 1 }
+        for i in 0..kept { t.reader.buf[i] = t.reader.buf[n - kept + i] }
+        if t.stopped || !t.report() { return false }
+    }
+}
+
+/// 1 or 2 for UTF-16, going by its mark or by how plain letters look in it, and 0 for anything else.
+pub fn utf16_kind(d: [u8]) -> i32 {
+    if d.len() < 4 { return 0 }
+    if d[0] == 0xFF && d[1] == 0xFE { return 1 }
+    if d[0] == 0xFE && d[1] == 0xFF { return 2 }
+    if d[1] == 0 && d[3] == 0 && is_plain(d[0]) && is_plain(d[2]) { return 1 }
+    if d[0] == 0 && d[2] == 0 && is_plain(d[1]) && is_plain(d[3]) { return 2 }
+    0
+}
+
+/// A letter, sign, space or new line that's the same in every encoding.
+fn is_plain(b: u8) -> bool { (b >= 32 && b < 127) || b == 9 || b == 10 || b == 13 }
+
+/// Whether this is UTF-8, except that its last letter may be cut off. Older files use Windows' own
+/// code page.
+pub fn is_utf8(d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        let more: u64 = if b < 0x80 { 0 } else if b >= 0xC2 && b < 0xE0 { 1 } else if b >= 0xE0 && b < 0xF0 { 2 } else if b >= 0xF0 && b < 0xF5 { 3 } else { return false }
+        for k in 1..more + 1 {
+            if i + k >= d.len() { return true }
+            if (d[i + k] & 0xC0) != 0x80 { return false }
+        }
+        i += more + 1
+    }
+    true
+}
+
+/// The code page text files had before UTF-8, in the language Windows is set to. What Windows calls
+/// the current one is UTF-8 for this program.
+fn old_page() -> u32 needs { Win } {
+    let buf: Vec<u16> = Vec.filled(8, 0)
+    let _ = Win.get_locale_info(0, 0x1004, mut buf, 8)
+    let n = std.num.parse_u64(from_wide(buf)) ?? 0
+    if n == 0 || n == 65001 { 1252 } else { n.to_u32() }
+}
+
+/// Takes the words that are between these bytes off the missing ones.
+fn Reader.find_in_bytes(mut r: Reader, from: u64, to: u64, page: u32) needs { Win } {
+    let left: Vec<u64> = []
+    let decoded = false
+    for m in r.missing {
+        let plain = r.needles[m].bytes.len() > 0
+        if !plain && !decoded {
+            let n = to - from
+            r.units = Vec.filled(n, 0)
+            let len = Win.multi_byte_to_wide_char(page, 0, r.buf[from..to], n.to_u32().to_i32(), mut r.units, n.to_u32().to_i32())
+            r.units.truncate(len.to_u64())
+            if len > 0 { let _ = Win.char_lower_buff(mut r.units, len.to_u32()) }
+            decoded = true
+        }
+        let there = if plain { find_any_case(r.buf, from, to, r.needles[m].bytes) < to } else { contains_units(r.units, 0, r.units.len(), r.needles[m].units) }
+        if !there { left.push(m) }
+    }
+    r.missing = move left
+}
+
+fn Reader.find_in_units(mut r: Reader) {
+    let left: Vec<u64> = []
+    for m in r.missing { if !contains_units(r.units, 0, r.units.len(), r.needles[m].units) { left.push(m) } }
+    r.missing = move left
+}
+
+/// Where `word` first is in `d[from..to]`, or `to`. The word is in lower case, the text in any.
+pub fn find_any_case(d: [u8], from: u64, to: u64, word: [u8]) -> u64 {
+    let n = word.len()
+    if n == 0 { return from }
+    if to - from < n { return to }
+    // The first and the last letter are compared 32 places at a time, and the rest only where both
+    // are right. A letter's two cases differ in one bit, which is set in both here.
+    let bit_a = case_bit(word[0])
+    let bit_z = case_bit(word[n - 1])
+    let set_a = std.simd.u8x32.splat(bit_a)
+    let set_z = std.simd.u8x32.splat(bit_z)
+    let a = std.simd.u8x32.splat(word[0])
+    let z = std.simd.u8x32.splat(word[n - 1])
+    let i = from
+    while i + n + 31 <= to {
+        let hits = (((std.simd.u8x32.load(d, i) | set_a) == a) & ((std.simd.u8x32.load(d, i + n - 1) | set_z) == z)).bitmask()
+        while hits != 0 {
+            let at = i + hits.trailing_zeros().to_u64()
+            if is_word_at(d, at, word) { return at }
+            hits = hits & (hits - 1)
+        }
+        i += 32
+    }
+    while i + n <= to {
+        if (d[i] | bit_a) == word[0] && is_word_at(d, i, word) { return i }
+        i += 1
+    }
+    to
+}
+
+fn case_bit(b: u8) -> u8 { if b >= 'a' && b <= 'z' { 0x20 } else { 0 } }
+
+fn is_word_at(d: [u8], at: u64, word: [u8]) -> bool {
+    for k in 0..word.len() { if (d[at + k] | case_bit(word[k])) != word[k] { return false } }
+    true
+}
+
+/// Where the longest of the words that aren't in a file's name first is in its text, two lines before
+/// it so there's something to go by, and the number of that line. Or where the file starts.
+fn first_place(file: u64, words: str, name: str) -> (u64, u64) needs { Win } {
+    let fold = fold_text(name)
+    let word: Vec<u8> = []
+    for w in keywords(fold_text(words)) {
+        let plain = !w.wild && w.units.len() > word.len() && !contains_units(fold, 0, fold.len(), w.units)
+        for u in w.units { if u >= 128 { plain = false } }
+        if !plain { continue }
+        word.clear()
+        for u in w.units { word.push(u.to_u8()) }
+    }
+    if word.len() == 0 { return (0, 1) }
+    // Enough of what came before stays in reach to find the line's start.
+    let overlap = word.len() + REACH
+    let buf: Vec<u8> = Vec.filled(CHUNK + overlap, 0)
+    let kept: u64 = 0
+    // Where `buf` starts in the file, and how many lines end before that.
+    let base: u64 = 0
+    let lines: u64 = 0
+    let started = Win.get_tick_count()
+    loop {
+        let got: u32 = 0
+        if Win.read_file(file, mut buf[kept..], CHUNK.to_u32(), mut got, 0) == 0 || got == 0 { return (0, 1) }
+        let n = kept + got.to_u64()
+        let at = find_any_case(buf, 0, n, word)
+        if at < n {
+            let from = lines_before(buf, at, 2)
+            return (base + from, lines + count_lines(buf, from) + 1)
+        }
+        // Nobody waits longer than that for a preview.
+        if Win.get_tick_count() - started > 2000 { return (0, 1) }
+        kept = if n < overlap { n } else { overlap }
+        lines += count_lines(buf, n - kept)
+        base += n - kept
+        for i in 0..kept { buf[i] = buf[n - kept + i] }
+    }
+}
+
+/// Where the line starts that's up to `up` lines above the one at `at`, as long as that's near enough
+/// for both to be in the preview pane.
+pub fn lines_before(d: [u8], at: u64, up: u64) -> u64 {
+    let i = at
+    let best = Option<u64>.None
+    let seen: u64 = 0
+    while seen <= up && at - i < REACH {
+        if i == 0 || d[i - 1] == '\n' {
+            best = .Some(i)
+            seen += 1
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    if best is .Some(b) { return b }
+    // In a very long line, a little before it has to do, where a letter starts.
+    i = at - 60
+    while i < at && (d[i] & 0xC0) == 0x80 { i += 1 }
+    i
+}
+
+/// How many lines end before `to`.
+fn count_lines(d: [u8], to: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        i = std.bytes.find_byte(d, i, to, '\n')
+        if i >= to { return n }
+        n += 1
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zip files with XML in them
+// ---------------------------------------------------------------------------------------------
+
+/// Looks through the parts of an Office file that hold its text.
+fn Hunt.search_zip(mut t: Hunt, file: u64, size: u64) -> bool needs { Win } {
+    // The list of what's in a zip is at its end, and where that starts is in the last few bytes.
+    let tail = if size < CHUNK { size } else { CHUNK }
+    if !read_part(file, size - tail, tail, mut t.reader.packed) { return false }
+    let list = zip_list(t.reader.packed, size)
+    if list.1 == 0 || list.1 > MOST_PACKED { return false }
+    if !read_part(file, list.0, list.1, mut t.reader.packed) { return false }
+    let parts = text_parts(t.reader.packed)
+    let found = false
+    for p in parts {
+        if t.stopped || !t.report() { break }
+        // The name makes it the same turn for all threads, and for all windows.
+        let turn = if p.full > BIG_PART { Win.create_mutex(0, 0, wide("Local\\bloodyfiles-unpack")) } else { 0 }
+        if turn != 0 { let _ = Win.wait_one(turn, 10_000) }
+        t.reader.search_part(file, p, size)
+        if turn != 0 {
+            let _ = Win.release_mutex(turn)
+            let _ = Win.close_handle(turn)
+        }
+        if t.reader.missing.len() == 0 {
+            found = true
+            break
+        }
+    }
+    found
+}
+
+/// Looks for the missing words in one part.
+fn Reader.search_part(mut r: Reader, file: u64, p: ZipPart, size: u64) needs { Win } {
+    r.text.clear()
+    if r.unpack(file, p, size) {
+        strip_markup(mut r.text)
+        let n = r.text.len()
+        // The text is searched where a text file's would be, and bit by bit, as decoding takes room too.
+        std.mem.swap(mut r.buf, mut r.text)
+        let from: u64 = 0
+        while from < n && r.missing.len() > 0 {
+            let to = if n - from > BIG_PART { from + BIG_PART } else { n }
+            r.find_in_bytes(from, to, 65001)
+            from = if to < n { to - r.overlap } else { n }
+        }
+        std.mem.swap(mut r.buf, mut r.text)
+    }
+    // One big file shouldn't make the whole search hold on to its size.
+    if r.packed.cap() > BIG_PART { r.packed = [] }
+    if r.text.cap() > BIG_PART { r.text = [] }
+}
+
+/// Fills `out` with `n` bytes from `at`.
+fn read_part(file: u64, at: u64, n: u64, mut out: Vec<u8>) -> bool needs { Win } {
+    if Win.set_file_pointer(file, at.to_i64(), 0, 0) == 0 { return false }
+    if out.len() < n { out = Vec.filled(n, 0) } else { out.truncate(n) }
+    let got: u32 = 0
+    Win.read_file(file, mut out, n.to_u32(), mut got, 0) != 0 && got.to_u64() == n
+}
+
+/// One file in a zip: where its header is, how long it is there, how long it is unpacked, and whether
+/// it's packed at all.
+@derive(Copy)
+pub struct ZipPart { at: u64, size: u64, full: u64, packed: bool }
+
+/// Where a zip's list of files starts and how long it is, going by the zip's last bytes.
+pub fn zip_list(end: [u8], size: u64) -> (u64, u64) {
+    if end.len() < 22 { return (0, 0) }
+    let i = end.len() - 22
+    loop {
+        if end[i] == 'P' && end[i + 1] == 'K' && end[i + 2] == 5 && end[i + 3] == 6 {
+            let n = little(end, i + 12, 4)
+            let at = little(end, i + 16, 4)
+            if at + n <= size { return (at, n) }
+        }
+        if i == 0 { return (0, 0) }
+        i -= 1
+    }
+}
+
+/// The files with text in a zip's list of files.
+pub fn text_parts(list: [u8]) -> Vec<ZipPart> {
+    let out: Vec<ZipPart> = []
+    let i: u64 = 0
+    while i + 46 <= list.len() {
+        if little(list, i, 4) != 0x0201_4B50 { break }
+        let name_len = little(list, i + 28, 2)
+        let next = i + 46 + name_len + little(list, i + 30, 2) + little(list, i + 32, 2)
+        if next > list.len() { break }
+        let name = std.text.from_utf8_lossy(list[i + 46..i + 46 + name_len])
+        let how = little(list, i + 10, 2)
+        // The lowest flag is for files with a password.
+        if has_text(name) && (how == 0 || how == 8) && (list[i + 8] & 1) == 0 {
+            out.push(ZipPart { at: little(list, i + 42, 4), size: little(list, i + 20, 4), full: little(list, i + 24, 4), packed: how == 8 })
+        }
+        i = next
+    }
+    out
+}
+
+/// Whether this part of an Office file, an OpenDocument file or an e-book has what people read.
+pub fn has_text(name: str) -> bool {
+    if name == "content.xml" || name == "xl/sharedStrings.xml" { return true }
+    if name.ends_with("html") || name.ends_with(".htm") { return true }
+    if !name.ends_with(".xml") { return false }
+    for start in ["word/document", "word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments", "xl/worksheets/", "xl/comments", "ppt/slides/", "ppt/notesSlides/"] {
+        if name.starts_with(start) { return true }
+    }
+    false
+}
+
+/// Puts one part into `r.text`.
+fn Reader.unpack(mut r: Reader, file: u64, p: ZipPart, size: u64) -> bool needs { Win } {
+    if p.size == 0 || p.at + 30 > size || !read_part(file, p.at, 30, mut r.packed) || little(r.packed, 0, 4) != 0x0403_4B50 { return false }
+    let start = p.at + 30 + little(r.packed, 26, 2) + little(r.packed, 28, 2)
+    if start >= size { return false }
+    let n = p.size
+    if n > MOST_PACKED { n = MOST_PACKED }
+    if n > size - start { n = size - start }
+    if !p.packed { return read_part(file, start, n, mut r.text) }
+    if !read_part(file, start, n, mut r.packed) { return false }
+    let options = std.compress.deflate.Options { max_out: MOST_TEXT, size_hint: p.full }
+    (try std.compress.deflate.inflate_prefix_with_scratch_into(r.packed, options, 32_768, mut r.tables, mut r.text)) is .Ok(_)
+}
+
+/// A number from `n` bytes, the lowest first.
+fn little(d: [u8], at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for k in 0..n { if at + k < d.len() { out = out | (d[at + k].to_u64() << (8 * k)) } }
+    out
+}
+
+/// Leaves only the words of an XML or HTML file, with a new line where a paragraph, a cell or the like
+/// begins or ends. Letters can change their looks in the middle of a word, so other tags leave nothing.
+pub fn strip_markup(mut v: Vec<u8>) {
+    let breaks: Vec<u64> = []
+    for s in ["p", "br", "tab", "line-break", "si", "c", "row", "h", "li", "div", "tr", "td", "th", "title", "h1", "h2", "h3", "h4", "h5", "h6", "s", "table-cell"] {
+        breaks.push(tag_code(std.bytes.of_str(s), 0, s.len()))
+    }
+    // Formulas, field codes and scripts aren't there to be read.
+    let hidden: Vec<u64> = []
+    for s in ["f", "instrText", "script", "style"] { hidden.push(tag_code(std.bytes.of_str(s), 0, s.len())) }
+    let cell = tag_code(std.bytes.of_str("c"), 0, 1)
+    // The tag whose end is waited for, or 0.
+    let skipping: u64 = 0
+    let n = v.len()
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = v[i]
+        // In a script, `<` can be just that. Only the end matters there.
+        if b == '<' && (skipping == 0 || (i + 1 < n && v[i + 1] == '/')) {
+            let end = std.bytes.find_byte(v, i, n, '>')
+            if end == n { break }
+            let closing = v[i + 1] == '/'
+            let from = if closing { i + 2 } else { i + 1 }
+            let to = from
+            while to < end && v[to] != ' ' && v[to] != '/' && v[to] != '\n' && v[to] != '\r' && v[to] != '\t' {
+                // What's before a colon only says whose tag it is.
+                if v[to] == ':' { from = to + 1 }
+                to += 1
+            }
+            let tag = tag_code(v, from, to)
+            let empty = v[end - 1] == '/'
+            if skipping != 0 {
+                if tag == skipping { skipping = 0 }
+            } else if !closing && !empty && (hidden.contains(tag) || (tag == cell && is_shared(v, to, end))) {
+                skipping = tag
+            }
+            if skipping == 0 && breaks.contains(tag) && out > 0 && v[out - 1] != '\n' {
+                v[out] = '\n'
+                out += 1
+            }
+            i = end + 1
+            continue
+        }
+        if skipping != 0 {
+            i += 1
+            continue
+        }
+        if b == '&' {
+            let (letter, next) = entity(v, i)
+            if next > 0 {
+                out = put_letter(mut v, out, letter)
+                i = next
+                continue
+            }
+        }
+        v[out] = b
+        out += 1
+        i += 1
+    }
+    v.truncate(out)
+}
+
+/// A cell that only has the number of a text, which is in another part.
+fn is_shared(v: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i + 6 <= to {
+        if v[i] == ' ' && v[i + 1] == 't' && v[i + 2] == '=' && v[i + 4] == 's' && v[i + 5] == v[i + 3] { return true }
+        i += 1
+    }
+    false
+}
+
+/// A number that stands for a tag's name, to compare by.
+fn tag_code(v: [u8], from: u64, to: u64) -> u64 {
+    let sum: u64 = 7
+    for i in from..to { sum = (sum * 131 + v[i].to_u64()) % 1_000_000_007 }
+    sum
+}
+
+/// The letter that something like `&amp;` or `&#228;` at `i` stands for, and where it ends. Or 0.
+fn entity(v: [u8], i: u64) -> (u32, u64) {
+    let end = i + 1
+    while end < v.len() && end - i < 11 && v[end] != ';' { end += 1 }
+    if end >= v.len() || v[end] != ';' || end == i + 1 { return (0, 0) }
+    if v[i + 1] == '#' {
+        let hex = v[i + 2] == 'x' || v[i + 2] == 'X'
+        let sum: u32 = 0
+        for k in (if hex { i + 3 } else { i + 2 })..end {
+            let b = v[k]
+            let digit: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() } else if hex && (b | 0x20) >= 'a' && (b | 0x20) <= 'f' { ((b | 0x20) - 'a').to_u32() + 10 } else { return (0, 0) }
+            sum = sum * (if hex { 16u32 } else { 10u32 }) + digit
+            if sum > 0x10_FFFF { return (0, 0) }
+        }
+        return if sum == 0 { (0, 0) } else { (sum, end + 1) }
+    }
+    let letter: u32 = match std.text.from_utf8_lossy(v[i + 1..end]) {
+        "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'', "nbsp" => ' '
+        _ => return (0, 0)
+    }
+    (letter, end + 1)
+}
+
+/// Writes a letter in UTF-8, which is never longer than what it was written as.
+fn put_letter(mut v: Vec<u8>, at: u64, c: u32) -> u64 {
+    let more: u32 = if c < 0x80 { 0 } else if c < 0x800 { 1 } else if c < 0x1_0000 { 2 } else { 3 }
+    let marks: [u32; 4] = [0, 0xC0, 0xE0, 0xF0]
+    for k in 0..more + 1 {
+        let bits = c >> (6 * (more - k))
+        v[at + k.to_u64()] = (if k == 0 { marks[more.to_u64()] | bits } else { 0x80 | (bits & 0x3F) }).to_u8()
+    }
+    at + more.to_u64() + 1
+}

@@ -5,7 +5,7 @@
 namespace bloodyfiles
 
 pub struct Job {
-    /// copy, move, paste-move, recycle, delete, open, terminal, thumb, pick, menu or properties, and for
+    /// copy, move, paste-move, recycle, delete, open, terminal, thumb, tiles, pick, menu or properties, and for
     /// the Recycle Bin restore, unbin (delete for good) or empty. On a phone also rename and new-folder,
     /// which need no helper elsewhere, and share.
     verb: str
@@ -99,6 +99,7 @@ pub shareable extern service Shell {
     fn bind_to_object(parent: u64, pidl: u64, bind: u64, iid: Guid, mut out: u64) -> i32 = "SHBindToObject"
     fn last_id(pidl: u64) -> u64 = "ILFindLastID"
     fn item_at(place: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromIDList"
+    fn made_up_place(@ptr path: [u16]) -> u64 = "SHSimpleIDListFromPath"
     fn set_clipboard(data: u64) -> i32 = "OleSetClipboard"
     fn is_on_clipboard(data: u64) -> i32 = "OleIsCurrentClipboard"
     fn join_ids(place: u64, id: u64) -> u64 = "ILCombine"
@@ -221,6 +222,7 @@ pub fn run_job(job: Job, terminal: i32) -> u8 needs { Win, Shell, Com, ShellCall
         // Without asking, as the window has.
         "empty" => Shell.empty_bin(0, 0, 1) >= 0
         "thumb" => send_thumbnail(job)
+        "tiles" => send_tiles(job)
         "menu" | "properties" | "restore" | "unbin" => shell_menu(job)
         _ => false
     }
@@ -348,18 +350,67 @@ fn send_thumbnail(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
     if is_phone(job.paths[0]) { item = phone_item(job.paths[0], IID_IMAGE_FACTORY) } else { let _ = Shell.create_item(wide(job.paths[0]), 0, IID_IMAGE_FACTORY, mut item) }
     if item == 0 { return false }
     defer release(item)
+    send_image(item, 0, size, window, id) != 0
+}
+
+/// Sends the window the pictures for its icon view, one by one, until it has enough. `job.arg` is the batch's number, the
+/// size wanted and the window. Each path starts with the letter for how, as in `Want`.
+fn send_tiles(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
+    let parts = job.arg.split("|")
+    if parts.len() != 3 { return false }
+    let batch = std.num.parse_u64(parts[0]) ?? return false
+    let size = std.num.parse_u64(parts[1]) ?? return false
+    let window = std.num.parse_u64(parts[2]) ?? return false
+    let tried: u64 = 0
+    for p in job.paths {
+        let how = p.byte(0)
+        let path = sub(p, 1, p.len())
+        let item: u64 = 0
+        if how == 'k' {
+            // Windows only looks at the name, so there needn't be such a file.
+            let place = Shell.made_up_place(wide(path))
+            if place != 0 { let _ = Shell.item_at(place, IID_IMAGE_FACTORY, mut item) }
+            Win.co_task_mem_free(place)
+        } else {
+            if how == 'f' {
+                let buf: Vec<u16> = Vec.filled(520, 0)
+                let _ = Win.get_windows_directory(mut buf, 520)
+                path = from_wide(buf)
+            }
+            let _ = Shell.create_item(wide(path), 0, IID_IMAGE_FACTORY, mut item)
+        }
+        // SIIGBF_ICONONLY, or SIIGBF_THUMBNAILONLY, with SIIGBF_INCACHEONLY for what's in the cloud
+        let flags: u32 = if how == 't' { 0x8 } else if how == 'c' { 0x18 } else { 0x4 }
+        let id = TILE_PICTURE | (batch << 16) | tried
+        let answer = if item == 0 { 0 } else { send_image(item, flags, size, window, id) }
+        release(item)
+        // Without one, the window hears about that too.
+        if answer == 0 { answer = Win.send_copy(window, 0x4A, 0, CopyData { id, size: 0, data: std.ffi.MutPtr.null<u32>() }) }
+        tried += 1
+        if answer != 1 { break }
+    }
+    let _ = Win.post_message(window, WM_TILES_DONE, batch, tried.to_i64())
+    true
+}
+
+/// Sends a shell item's picture, and answers what the window said, or 0 if there's none.
+fn send_image(item: u64, flags: u32, size: u64, window: u64, id: u64) -> i64 needs { Win, Shell, Com, std.Unsafe } {
     let bitmap: u64 = 0
-    if Com.get_image(method(item, 3), item, size | (size << 32), 0, mut bitmap) < 0 { return false }
+    if Com.get_image(method(item, 3), item, size | (size << 32), flags, mut bitmap) < 0 { return 0 }
+    defer { let _ = Win.delete_object(bitmap) }
     let facts = BitmapFacts {}
-    if Shell.get_bitmap(bitmap, 32, mut facts) == 0 || facts.width <= 0 || facts.height <= 0 { return false }
+    if Shell.get_bitmap(bitmap, 32, mut facts) == 0 || facts.width <= 0 || facts.height <= 0 { return 0 }
     let n = facts.width.to_u64() * facts.height.to_u64()
-    let data = std.ffi.MutPtr.from_raw<u32>(Win.heap_alloc(Win.get_process_heap(), 8, 8 + n * 4).raw())
-    if data.is_null() { return false }
+    let data = std.ffi.MutPtr.from_raw<u32>(Win.co_task_mem_alloc(8 + n * 4))
+    if data.is_null() { return 0 }
+    defer { Win.co_task_mem_free(data.raw()) }
     data.write(facts.width.to_u32())
     data.write_at(1, facts.height.to_u32())
     let dc = Win.create_compatible_dc(0)
     let info = BitmapInfo { width: facts.width, height: -facts.height }
-    if Shell.get_pixels(dc, bitmap, 0, facts.height.to_u32(), data.raw() + 8, mut info, 0) == 0 { return false }
+    let read = Shell.get_pixels(dc, bitmap, 0, facts.height.to_u32(), data.raw() + 8, mut info, 0)
+    let _ = Win.delete_dc(dc)
+    if read == 0 { return 0 }
     // Some pictures come without any opacity, which would make them invisible, and some with
     // colours that haven't been multiplied by it, which would fringe their edges.
     let shaped = false
@@ -375,7 +426,7 @@ fn send_thumbnail(job: Job) -> bool needs { Win, Shell, Com, std.Unsafe } {
     } else if raw {
         for i in 0..n { data.write_at(i + 2, premultiplied(data.read_at(i + 2))) }
     }
-    Win.send_copy(window, 0x4A, 0, CopyData { id, size: (8 + n * 4).to_u32(), data }) != 0
+    Win.send_copy(window, 0x4A, 0, CopyData { id, size: (8 + n * 4).to_u32(), data })
 }
 
 /// `kind` is a `P_TERMINAL` value.

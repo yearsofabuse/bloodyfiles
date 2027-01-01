@@ -6,7 +6,7 @@ namespace bloodyfiles
 /// The path of a tab that shows Settings. No folder's path looks like it.
 pub const PAGE: str = "|settings"
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.8.0"
 
 pub struct Page {
     /// Which page is open, as a place in `page_list`.
@@ -500,8 +500,10 @@ fn apply(h: u64, effect: u32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sy
                 let (key, desc) = a.sort_for(a.tabs[i].path)
                 a.tabs[i].key = key
                 a.tabs[i].desc = desc
+                a.tabs[i].view = a.view_for(a.tabs[i].path)
                 true
             })
+            fit_view(h)
             rearrange(h)
         }
         if (effect & E_READ) != 0 { refresh(h) }

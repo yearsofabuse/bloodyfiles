@@ -273,13 +273,13 @@ pub fn Canvas.words_plain(v: Canvas, font: u64, s: str, r: Rect, c: u32, wrap: b
     v.words(font, wide(s), r, c, if wrap { 0x2850 } else { 0x840 })
 }
 
-/// The same with every line's number beside it. A wrapped line goes on below its start, not below the number.
-pub fn Canvas.words_numbered(v: Canvas, font: u64, s: str, r: Rect, c: u32, faint: u32, wrap: bool) needs { Win, Gfx, std.Unsafe } {
+/// The same with every line's number beside it, counting from `first`. A wrapped line goes on below its start, not below the number.
+pub fn Canvas.words_numbered(v: Canvas, font: u64, s: str, first: u64, r: Rect, c: u32, faint: u32, wrap: bool) needs { Win, Gfx, std.Unsafe } {
     let lines = s.split("\n")
     let _ = Win.select_object(v.dc, font)
     let one = Rect {}
     let pitch = larger(Win.draw_text(v.dc, wide("0"), -1, mut one, 0xC20), 1)
-    let column = one.right * "${lines.len()}".len().to_i32()
+    let column = one.right * "${first + lines.len() - 1}".len().to_i32()
     let left = r.left + column + pitch
     let y = r.top
     for i in 0..lines.len() {
@@ -291,7 +291,7 @@ pub fn Canvas.words_numbered(v: Canvas, font: u64, s: str, r: Rect, c: u32, fain
             tall = larger(Win.draw_text(v.dc, wide(lines[i]), -1, mut box, 0x2C50), pitch)
         }
         let row = Rect { top: y, bottom: smaller(y + tall, r.bottom), ..r }
-        v.words(font, wide("${i + 1}"), Rect { right: r.left + column, ..row }, faint, 0x802)
+        v.words(font, wide("${first + i}"), Rect { right: r.left + column, ..row }, faint, 0x802)
         v.words_plain(font, lines[i].clone(), Rect { left, ..row }, c, wrap)
         y += tall
     }

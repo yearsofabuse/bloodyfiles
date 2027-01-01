@@ -32,7 +32,11 @@ fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
             if a.listing.error == 0 && a.listing.entries.len() > 0 && a.filter().is_empty() { return "Only hidden files match. Ctrl+H shows them." }
             if a.listing.error == 0 && !a.filter().is_empty() { return "None of these match “${a.query}”. Press Enter to search for it." }
             if a.listing.error == 0 && a.stopped { return "Stopped before anything was found. F5 searches again." }
-            if a.listing.error == 0 { return "Nothing called “${a.query}” ${s.where_text()}.${if s.everywhere { "" } else { " The magnifying glass beside the search box can search the whole PC." }}" }
+            if a.listing.error == 0 {
+                let what = if s.inside { "No file ${s.where_text()} has “${a.query}” in its name or text." } else { "Nothing called “${a.query}” ${s.where_text()}." }
+                let more = if s.inside { if s.everywhere { "" } else { "search the whole PC" } } else if s.everywhere { "look inside files too" } else { "search the whole PC, or look inside files too" }
+                return if more.is_empty() { what } else { "$what The magnifying glass beside the search box can $more." }
+            }
         }
         if !a.query.is_empty() { return "Nothing here matches “${a.query}”" }
         if a.listing.error != 0 { "Can't show this folder" } else { "This folder is empty" }
@@ -48,6 +52,10 @@ fn draw_list_back(h: u64, dc: u64) needs { Win, Gfx, std.Unsafe } {
 
 fn draw_row(h: u64, d: NmCustomDraw) needs { Win, Gfx, std.Unsafe } {
     let ui = ui_of(h)
+    if ui.view != VIEW_LIST {
+        draw_tile(h, d)
+        return
+    }
     let row = d.item
     // Messages first: the state can't be taken while the list might call back.
     let whole = Rect {}
@@ -170,17 +178,20 @@ pub fn SortKey.to_column(k: SortKey) -> u64 {
 
 /// One of Windows' own file icons, at this monitor's size.
 fn Canvas.icon(v: Canvas, ui: Ui, index: i32, r: Rect) needs { Win, Gfx, std.Unsafe } {
+    if ui.big_icons != 0 { v.icon_from(ui, ui.big_icons, index, ui.px(16), r) } else { v.icon_from(ui, ui.icons, index, 0, r) }
+}
+
+/// One from this list of icons, `side` pixels big, or as big as it is when that's 0.
+fn Canvas.icon_from(v: Canvas, ui: Ui, from: u64, index: i32, side: i32, r: Rect) needs { Win, Gfx, std.Unsafe } {
     let w: i32 = 16
     let t: i32 = 16
-    let _ = Win.image_list_size(ui.icons, mut w, mut t)
-    let from = ui.icons
-    // ILD_TRANSPARENT and ILD_PRESERVEALPHA, plus ILD_SCALE for the large ones.
+    let _ = Win.image_list_size(from, mut w, mut t)
+    // ILD_TRANSPARENT and ILD_PRESERVEALPHA, plus ILD_SCALE.
     let style: u32 = 0x1001
-    if ui.big_icons != 0 {
-        from = ui.big_icons
+    if side != 0 {
         style = 0x3001
-        w = ui.px(16)
-        t = w
+        w = side
+        t = side
     }
     // Drawn on its own empty canvas first. Windows would replace what's behind it, glass and all.
     let spot = Rect { right: w, bottom: t }

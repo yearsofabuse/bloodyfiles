@@ -32,6 +32,8 @@ const TIMER_MINUTE: u64 = 6
 const TIMER_ABOUT: u64 = 7
 /// Looks again whether a phone has been unlocked, which it may not tell.
 const TIMER_PHONE: u64 = 8
+/// Looks after the helpers that fetch pictures.
+const TIMER_TILES: u64 = 9
 
 const LVM_SETIMAGELIST: u32 = 0x1003
 const LVM_GETNEXTITEM: u32 = 0x100C
@@ -82,6 +84,10 @@ const CMD_TYPE_PATH: i32 = 29
 /// For the Recycle Bin.
 const CMD_RESTORE: i32 = 40
 const CMD_EMPTY: i32 = 41
+/// How files are shown, then List, Icons and Large icons.
+const CMD_SEARCH_INSIDE: i32 = 46
+const CMD_VIEW: i32 = 42
+const CMD_VIEW_LIST: i32 = 43
 /// Then Date, Type and Size.
 const CMD_SORT_NAME: i32 = 30
 /// The date, type and size columns.
@@ -149,7 +155,10 @@ fn start_read(h: u64, mut a: App) needs { Win, Threads } {
 }
 
 /// Where the date groups start, or nothing when dates aren't grouped.
-fn App.bounds(a: App) -> Vec<u64> needs { Win } { if a.ui.prefs.on(P_GROUPS) { date_bounds() } else { [] } }
+fn App.bounds(a: App) -> Vec<u64> needs { Win } { if a.grouping() { date_bounds() } else { [] } }
+
+/// Windows can't put headings between icons.
+fn App.grouping(a: App) -> bool { a.ui.prefs.on(P_GROUPS) && a.tabs[a.current].view == VIEW_LIST }
 
 /// What the current tab shows, and in what order.
 fn App.rules(a: App) -> Rules {
@@ -210,6 +219,7 @@ fn show_tab(h: u64, move a: App, select: str) needs { Win, Threads } {
     let (key, desc) = a.sort_for(path)
     a.tabs[a.current].key = key
     a.tabs[a.current].desc = desc
+    a.tabs[a.current].view = a.view_for(path)
     let words = ""
     if search_of(path) is .Some(s) { words = s.words }
     a.query = words.clone()
@@ -324,6 +334,7 @@ fn on_listed(h: u64, answer: u64) needs { Win, Gfx, std.Unsafe } {
     if !same {
         a.icons.clear()
         a.icons_asked.clear()
+        a.drop_pictures(false)
     }
     if a.watch != 0 && (!same || done.listing.error != 0) {
         let _ = Win.find_close_change(a.watch)
@@ -334,7 +345,7 @@ fn on_listed(h: u64, answer: u64) needs { Win, Gfx, std.Unsafe } {
     a.loading = false
     let rules = a.rules()
     let filter = a.filter()
-    let stale = rules != done.rules || filter != done.query || a.ui.prefs.on(P_GROUPS) != done.grouped
+    let stale = rules != done.rules || filter != done.query || a.grouping() != done.grouped
     let was = a.listing.entries.len()
     a.listing = std.mem.replace(mut done.listing, Listing.empty())
     if stale {
@@ -352,6 +363,7 @@ fn on_listed(h: u64, answer: u64) needs { Win, Gfx, std.Unsafe } {
     if asked && picked.len() == 0 && Win.get_tick_count() < a.select_until { a.select_next = move names } else { a.rename_next = false }
     put(h, move a)
     let _ = Win.kill_timer(h, TIMER_SLOW)
+    fit_view(h)
     show_rows(ui, count, same)
     select_rows(h, picked)
     if asked && picked.len() > 0 {
@@ -551,7 +563,7 @@ fn open_tab(h: u64, path: str, select: str, front: bool) needs { Win, Threads } 
     show_tab(h, move a, select)
 }
 
-fn a_tab(path: str) -> Tab { Tab { path: path.clone(), back: [], forward: [], key: .Name, desc: false } }
+fn a_tab(path: str) -> Tab { Tab { path: path.clone(), back: [], forward: [], key: .Name, desc: false, view: VIEW_LIST } }
 
 /// The + button and Ctrl+T.
 fn new_tab(h: u64) needs { Win, Threads, std.Unsafe } {
@@ -628,31 +640,49 @@ fn next_tab(h: u64, back: bool) needs { Win, Threads } {
 
 /// Hands a job to a helper process. The helper says when it's done, for folders we can't watch.
 fn start_job(h: u64, job: Job) needs { Win, std.sys.Fs } {
-    let name = "bloodyfiles-${Win.get_current_process_id()}-${Win.get_tick_count()}.job"
+    let process = start_helper(h, job, "")
+    if process != 0 {
+        let _ = Win.close_handle(process)
+        return
+    }
+    let e = Win.get_last_error()
+    warn(h, if e == 0 { "Couldn't write to the temporary folder, so nothing was done." } else { "Windows couldn't start the helper. ${error_text(e)}" })
+}
+
+/// The same, but answers the process, or 0. `tag` tells jobs started at the same moment apart.
+fn start_helper(h: u64, job: Job, tag: str) -> u64 needs { Win, std.sys.Fs } {
+    let name = "bloodyfiles-${Win.get_current_process_id()}-${Win.get_tick_count()}$tag.job"
     let file = join_path(clean_path(temp_dir()) ?? "C:\\", name)
     let wrote = try std.sys.write_text(file, job.encode())
     if wrote.is_err() {
-        warn(h, "Couldn't write to the temporary folder, so nothing was done.")
-        return
+        Win.set_last_error(0)
+        return 0
     }
-    if !start_self("--job \"$file\" $h") {
-        let why = error_text(Win.get_last_error())
+    let process = start_process("--job \"$file\" $h")
+    if process == 0 {
+        let e = Win.get_last_error()
         let _ = try std.sys.Fs.remove(file)
-        warn(h, "Windows couldn't start the helper. $why")
+        Win.set_last_error(e)
     }
+    process
 }
 
-/// Starts bloodyfiles once more, and lets it come to the front.
 fn start_self(with: str) -> bool needs { Win } {
+    let process = start_process(with)
+    if process != 0 { let _ = Win.close_handle(process) }
+    process != 0
+}
+
+/// Starts bloodyfiles once more, and lets it come to the front. Answers the process, or 0.
+fn start_process(with: str) -> u64 needs { Win } {
     let exe = exe_path()
     let cmd = wide("\"$exe\" $with")
     let pi = ProcessInfo {}
     let si = StartupInfoW { cb: std.mem.size_of<StartupInfoW>().to_u32() }
-    if Win.create_process(0, mut cmd, 0, 0, 0, 0, 0, wide(parent_path(exe) ?? "C:\\"), si, mut pi) == 0 { return false }
+    if Win.create_process(0, mut cmd, 0, 0, 0, 0, 0, wide(parent_path(exe) ?? "C:\\"), si, mut pi) == 0 { return 0 }
     let _ = Win.allow_set_foreground(pi.pid)
     let _ = Win.close_handle(pi.thread)
-    let _ = Win.close_handle(pi.process)
-    true
+    pi.process
 }
 
 /// Another window, on what Settings says to open first. Instead of the tabs from last time it gets
@@ -835,6 +865,7 @@ fn edit_name(ui: Ui, row: u64) needs { Win, Gfx } {
     if ui.bin || ui.phone_top { return }
     let edit = Win.send_message(ui.list, LVM_EDITLABEL, row, 0).to_u64()
     if edit != 0 { solid(edit, true) }
+    place_name(ui.main)
 }
 
 /// Selects the name without its extension, as the list has just opened its edit box.
@@ -1024,8 +1055,12 @@ fn sort_menu(h: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
     let titles = column_titles()
     let items: Vec<(i32, str)> = [
         (CMD_SORT_NAME, "&Name"), (CMD_SORT_NAME + 1, "&${titles[ui.date_title()]}"), (CMD_SORT_NAME + 2, "&${titles[ui.kind_title()]}"), (CMD_SORT_NAME + 3, "&Size"), (0, "")
-        (CMD_ASCENDING, "&Ascending"), (CMD_DESCENDING, "D&escending"), (0, ""), (CMD_GROUPS, "&Group by date when sorted by date")
+        (CMD_ASCENDING, "&Ascending"), (CMD_DESCENDING, "D&escending")
     ]
+    if ui.view == VIEW_LIST {
+        items.push((0, ""))
+        items.push((CMD_GROUPS, "&Group by date when sorted by date"))
+    }
     let on: Vec<i32> = [CMD_SORT_NAME + key.to_column().to_i32(), if desc { CMD_DESCENDING } else { CMD_ASCENDING }]
     if groups { on.push(CMD_GROUPS) }
     run_command(h, show_menu(h, items, on, .Tool(CMD_SORT)))
@@ -1106,6 +1141,8 @@ fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.
         CMD_MENU => list_menu(h, .Tool(CMD_MENU))
         CMD_SCOPE => scope_menu(h, .Tool(CMD_SCOPE))
         CMD_LOCATION => open_location(h)
+        CMD_VIEW => view_menu(h)
+        CMD_VIEW_LIST | 44 | 45 => set_view(h, id - CMD_VIEW_LIST)
         CMD_GROUPS => flip(h, P_GROUPS)
         CMD_COLUMN | 51 | 52 => flip(h, P_COL_DATE + (id - CMD_COLUMN).to_u64())
         CMD_SORT_NAME | 31 | 32 | 33 => {
@@ -1268,6 +1305,8 @@ fn put_text(item: LvItemW, units: Vec<u16>) needs { std.Unsafe } {
 
 /// The list is about to show these rows: fetch the icons of programs and shortcuts among them.
 fn on_rows_coming(h: u64, from: i32, to: i32) needs { Win, Threads } {
+    // Tiles ask for their own pictures.
+    if ui_of(h).view != VIEW_LIST { return }
     let .Some(a) = take(h) else { return }
     let names: Vec<str> = []
     if from >= 0 && to >= from && to - from < 400 {
@@ -1336,6 +1375,11 @@ fn on_notify(h: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Com, Threads, std.U
         -113 => {
             let c = std.ffi.Ptr.from_raw<NmCacheHint>(l.to_u64()).read()
             on_rows_coming(h, c.from, c.to)
+            0
+        }
+        // LVN_GETINFOTIPW
+        -158 => {
+            on_tile_tip(h, l)
             0
         }
         -101 | -115 => {
@@ -1553,7 +1597,7 @@ fn move_tip(h: u64) needs { Win, std.Unsafe } {
 }
 
 fn tab_tip(path: str) -> str {
-    if search_of(path) is .Some(s) { return "“${s.words}” ${s.where_text()}" }
+    if search_of(path) is .Some(s) { return "“${s.words}” ${s.where_text()}${if s.inside { ", inside files too" } else { "" }}" }
     plain_path(shown_folder(path))
 }
 
@@ -1584,6 +1628,7 @@ fn App.tip_for(a: App, hit: Hit) -> str {
             CMD_PROPERTIES => "Properties (Alt+Enter)"
             CMD_MENU => "More"
             CMD_PREVIEW => "Preview pane (Alt+P)"
+            CMD_VIEW => "List or icons (Ctrl+mouse wheel)"
             _ => ""
         }
         _ => ""
@@ -1681,6 +1726,10 @@ pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe
             'X' if in_list => copy_files(h, true)
             'V' if in_list => paste_files(h)
             'A' if in_list => select_all(h)
+            // File Explorer's numbers for its views.
+            '1' | '2' if shift => set_view(h, VIEW_LARGE)
+            '3' | '4' if shift => set_view(h, VIEW_ICONS)
+            '5' | '6' if shift => set_view(h, VIEW_LIST)
             _ => {
                 if k < '1' || k > '9' { return false }
                 let n = std.hot.try_with_box<App, u64>(state_of(h), { a => a.tabs.len() }) ?? 1
@@ -1746,6 +1795,7 @@ pub fn on_key(h: u64, m: Msg) -> bool needs { Win, Gfx, Com, Threads, std.Unsafe
             1 => go_back(h, .Back)
             _ => {}
         }
+        0x25 | 0x27 if !shift => return step_over(h, k == 0x27)
         0x2E => delete_selected(h, shift)
         0x71 => begin_rename(h)
         0x74 => refresh(h)
@@ -1765,12 +1815,16 @@ fn place_list(h: u64) needs { Win } {
     let ui = ui_of(h)
     let (r, cut) = std.hot.try_with_box<App, (Rect, Point)>(state_of(h), { a => (a.layout().list, a.cut) }) ?? (Rect {}, Point {})
     if r.is_empty() { return }
-    // Twice, as a new height can bring the bar in or take it away.
+    // Another width can move every tile, but what was in sight should stay there.
+    let first = if ui.view != VIEW_LIST && ui.tile.x > 0 { top_row(ui) } else { -1 }
+    let was = row_top(ui, first)
+    // Twice, as a new height or other tiles can bring the bar in or take it away.
     for _ in 0..2u64 {
         let frame = Rect {}
         let _ = Win.get_window_rect(ui.list, mut frame)
         let extra = frame.width() - client(ui.list).right
         let _ = Win.set_window_pos(ui.list, 0, r.left, r.top, r.width() + extra, r.height(), 0x14)
+        if ui.view != VIEW_LIST { fit_tiles(h) }
     }
     if cut.x != r.width() || cut.y != r.height() {
         let _ = std.hot.try_with_box_mut<App, bool>(state_of(h), { a =>
@@ -1782,7 +1836,7 @@ fn place_list(h: u64) needs { Win } {
         // Rows end in rounded corners, so a new width changes all of them.
         redraw(ui.list)
     }
-    fit_columns(ui)
+    if ui.view == VIEW_LIST { fit_columns(ui) } else if first > 0 { scroll_by(ui, row_top(ui, first) - was) }
 }
 
 /// Follows the list's scrolling.
@@ -1811,7 +1865,8 @@ fn grab_bar(h: u64, y: i32) needs { Win } {
 }
 
 fn drag_bar(h: u64, y: i32) needs { Win } {
-    let (list, rows) = std.hot.try_with_box<App, (u64, i64)>(state_of(h), { a =>
+    // Rows in a list, and pixels among icons and in Settings.
+    let (list, steps) = std.hot.try_with_box<App, (u64, i64)>(state_of(h), { a =>
         let t = a.thumb()
         let track = a.track(a.layout())
         let room = (track.height() - t.height()).to_i64()
@@ -1821,15 +1876,15 @@ fn drag_bar(h: u64, y: i32) needs { Win } {
         let to = if at < 0 { 0 } else if at > room { most } else { (at * most + room / 2) / room };
         (a.ui.list, to - a.scroll.pos.to_i64())
     }) ?? (0, 0)
-    if rows == 0 { return }
+    if steps == 0 { return }
     if on_page(h) {
-        scroll_page(h, rows.to_i32())
+        scroll_page(h, steps.to_i32())
         return
     }
-    let row = Rect {}
-    let _ = Win.send_rect(list, LVM_GETITEMRECT, 0, mut row)
+    let row = Rect { bottom: 1 }
+    if ui_of(h).view == VIEW_LIST { let _ = Win.send_rect(list, LVM_GETITEMRECT, 0, mut row) }
     // LVM_SCROLL, in pixels
-    let _ = Win.send_message(list, 0x1014, 0, rows * row.height().to_i64())
+    let _ = Win.send_message(list, 0x1014, 0, steps * row.height().to_i64())
     let _ = Win.update_window(list)
 }
 
@@ -2022,7 +2077,9 @@ fn dress(h: u64) needs { Win, Gfx } {
     // A list control's rows are as tall as its images, so this empty list sets the height.
     ui.spacer = Win.image_list_create(ui.px(36), by_width(ui, P_ROWS, 24, 30, 38), 0x20, 1, 1)
     a.ui = ui
+    if old.dpi != dpi { a.drop_pictures(true) }
     put(h, move a)
+    make_tiles(h)
 
     let s = skin_of(ui)
     dress_edge(h, ui)
@@ -2043,13 +2100,17 @@ fn dress(h: u64) needs { Win, Gfx } {
     let _ = Win.send_message(ui.list, LVM_SETIMAGELIST, 1, ui.spacer.to_i64())
     let widths: [i32; 4] = [300, ui.px(DATE_WIDTH), ui.px(if ui.has_folders() { FOLDER_WIDTH } else { KIND_WIDTH }), size_width(ui)]
     for i in 1..4u64 { let _ = Win.send_message(ui.list, LVM_SETCOLUMNWIDTH, i, widths[i].to_i64()) }
-    let _ = Win.set_window_theme(ui.tips, wide(if dark { "DarkMode_Explorer" } else { "Explorer" }), 0)
+    // LVM_GETTOOLTIPS: the list has a tip of its own.
+    for tip in [ui.tips, Win.send_message(ui.list, 0x104E, 0, 0).to_u64()] {
+        let _ = Win.set_window_theme(tip, wide(if dark { "DarkMode_Explorer" } else { "Explorer" }), 0)
+    }
     // TTM_SETMAXTIPWIDTH, so a long path wraps.
     let _ = Win.send_message(ui.tips, 0x418, 0, ui.px(420).to_i64())
     if old.font != 0 {
         let _ = Win.image_list_destroy(old.spacer)
         old.drop_fonts()
     }
+    if ui.view != VIEW_LIST { place_list(h) }
     // Properties windows use the same fonts and colors.
     let other: u64 = 0
     loop {
@@ -2262,6 +2323,9 @@ fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Co
         WM_ICONS => on_icons(h, w)
         WM_STEM => select_stem(h)
         WM_JOB_DONE => refresh_unwatched(h)
+        WM_TILES => on_tiles_wanted(h)
+        WM_TILES_DONE => finish_batch(h, w, l.to_u64())
+        WM_ZOOM => on_zoom(h, w.to_i64().to_i32())
         WM_FIT => on_column_dragged(h, w)
         WM_PREFS => on_prefs(h)
         WM_COLUMNS => columns_menu(h)
@@ -2342,6 +2406,7 @@ fn on_timer(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys
             if locked { refresh(h) }
         }
         TIMER_ABOUT => update_about(h)
+        TIMER_TILES => check_helpers(h)
         // A slow folder: stop showing the last one's files.
         TIMER_SLOW => {
             let .Some(a) = take(h) else { return }
@@ -2438,6 +2503,17 @@ pub fn list_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
             if row >= 0 { let _ = Win.post_message(owner, WM_MIDDLE, row.to_u64(), 0) }
             return 0
         }
+        // Ctrl and the wheel
+        if m == 0x020A && (w & 8) != 0 {
+            let _ = Win.post_message(owner, WM_ZOOM, high(w.to_i64()).to_i64().to_u64(), 0)
+            return 0
+        }
+        // The list moves the rename box whenever its text changes.
+        if m == 0x0111 {
+            let answer = Win.call_window_proc(Win.get_window_long(h, GWLP_USERDATA), h, m, w, l)
+            place_name(owner)
+            return answer
+        }
         match m {
             // Everything that can scroll: painting, sizing, keys, timers, the wheel and requests.
             0x000F | 0x0005 | 0x0100 | 0x0113 | 0x0115 | 0x020A | 0x1013 | 0x1014 | 0x102F => {
@@ -2465,7 +2541,8 @@ pub fn list_proc(h: u64, m: u32, w: u64, l: i64) -> i64 {
                 let _ = Win.post_message(owner, WM_COLUMNS, 0, 0)
                 return 1
             }
-            if hdr.code.to_i32() == -12 {
+            // The list's tip asks as well, but draws itself.
+            if hdr.code.to_i32() == -12 && hdr.from == Win.send_message(h, 0x101F, 0, 0).to_u64() {
                 let d = std.ffi.Ptr.from_raw<NmCustomDraw>(l.to_u64()).read()
                 if d.stage == 1 { return 0x30 }
                 if d.stage == 0x10001 {
@@ -2519,8 +2596,9 @@ fn App.start_preview(mut a: App, only: Option<u64>) needs { Win } {
             .None => ""
         }
         next.title = a.ui.shown_name(name, entry.is_dir())
+        if search_of(a.listing.path) is .Some(s) { if s.inside { next.find = s.words.clone() } }
     }
-    if next.path == a.preview.path && next.when == a.preview.when && next.size == a.preview.size { return }
+    if next.path == a.preview.path && next.find == a.preview.find && next.when == a.preview.when && next.size == a.preview.size { return }
     if a.preview.bitmap != 0 { let _ = Win.delete_object(a.preview.bitmap) }
     next.id += 1
     a.preview = move next
@@ -2538,13 +2616,13 @@ fn forget_preview(h: u64) needs { Win } {
 /// Fetches what the preview pane is waiting for. Text is read on a thread. Pictures come from
 /// Windows' own thumbnails, made in a helper so their decoders never load into this process.
 fn load_preview(h: u64) needs { Win, Threads, std.sys.Fs } {
-    let (path, id, size, open) = std.hot.try_with_box<App, (str, u64, i32, bool)>(state_of(h), { a =>
-        (a.preview.path.clone(), a.preview.id, larger(a.layout().preview.width() - a.ui.px(36), 1), !a.layout().preview.is_empty())
-    }) ?? ("", 0, 0, false)
+    let (path, find, id, size, open) = std.hot.try_with_box<App, (str, str, u64, i32, bool)>(state_of(h), { a =>
+        (a.preview.path.clone(), a.preview.find.clone(), a.preview.id, larger(a.layout().preview.width() - a.ui.px(36), 1), !a.layout().preview.is_empty())
+    }) ?? ("", "", 0, 0, false)
     if !open || path.is_empty() { return }
     let prefs = ui_of(h).prefs
     if prefs.on(P_TEXT_SHOWN) && is_text_name(leaf_name(path)) && !is_phone(path) {
-        start_thread(Threads.text_thread(), std.hot.box_new_shared<TextJob>(TextJob { hwnd: h, id, path }))
+        start_thread(Threads.text_thread(), std.hot.box_new_shared<TextJob>(TextJob { hwnd: h, id, path, find }))
     } else if prefs.on(P_PICTURES_SHOWN) {
         start_job(h, Job { verb: "thumb", arg: "$id|$size|$h", paths: [move path] })
     }
@@ -2555,6 +2633,7 @@ fn on_text(h: u64, answer: u64) needs { Win } {
     let area = std.hot.try_with_box_mut<App, Rect>(state_of(h), { a =>
         if a.preview.id != done.id { return Rect {} }
         a.preview.text = done.text.clone()
+        a.preview.line = done.line
         a.layout().preview
     }) ?? Rect {}
     if !area.is_empty() { let _ = Win.invalidate(h, area, 0) }
@@ -2571,6 +2650,7 @@ fn on_picture(h: u64, l: i64) -> i64 needs { Win, Gfx, Com, Threads, std.Unsafe,
         on_folder_picked(h, from_wide(units))
         return 1
     }
+    if (d.id & 0xFFFF_0000_0000_0000) == TILE_PICTURE { return on_tile(h, l, d.id) }
     let wanted = std.hot.try_with_box<App, bool>(state_of(h), { a => a.preview.id == d.id && a.preview.bitmap == 0 }) ?? false
     if !wanted { return 1 }
     let .Some((bitmap, size)) = picture_in(l, d.id) else { return 0 }
@@ -2636,8 +2716,8 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
     let search = Win.create_window(0, wide("EDIT"), wide(""), 0x4000_0080, 0, 0, 10, 10, h, 3, inst, 0)
     if list == 0 || address == 0 || search == 0 { return 5 }
     let header = Win.send_message(list, 0x101F, 0, 0).to_u64()
-    // Full row select, header drag, double buffering, label tips.
-    let _ = Win.send_message(list, 0x1036, 0, 0x14030)
+    // Full row select, header drag, double buffering and tips for names that are cut off.
+    let _ = Win.send_message(list, 0x1036, 0, 0x1_4030)
     let titles = column_titles()
     let first: Vec<str> = ["Name", titles[0].clone(), titles[2].clone(), "Size"]
     for i in 0..4u64 {
@@ -2672,7 +2752,7 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
         ui, tabs: move tabs, current
         listing: Listing.empty(), read_id: 0, loading: false, read_ms: 0, refresh_due: false, watch: 0
         query: "", home: home_folder(), looked: 0, hunters: 0, results_id: 0, cut_short: false, stopped: false, clicked: 0, page: Page {}, start_folder: settings.folder.clone(), closed_groups: 0, closed_sections: settings.closed_sections
-        sorts: settings.sorts.clone(), closed_tabs: [], may_rename: false, downloads: known_folder(DOWNLOADS_FOLDER) ?? "", preview: Preview {}, drop: .None, drag: Drag {}, select_next: [], rename_next: false, select_until: 0, renaming: ""
+        sorts: settings.sorts.clone(), seen: settings.seen.clone(), pictures: Pictures.none(), zoomed: 0, closed_tabs: [], may_rename: false, downloads: known_folder(DOWNLOADS_FOLDER) ?? "", preview: Preview {}, drop: .None, drag: Drag {}, select_next: [], rename_next: false, select_until: 0, renaming: ""
         places: load_places(settings.pins, settings.prefs), pins: settings.pins.clone(), kinds: Map.new(), icons: Map.new()
         icons_asked: Set.new(), top_hits: [], tool_hits: [], side_hits: [], hot: .None, menu: Menu {}, address_open: false, search_open: false
         selected: 0, selected_bytes: 0, can_paste: false, scroll: ScrollInfo {}, grab: -1, cut: Point {}, side_scroll: 0, side_height: 0, width: 0, height: 0

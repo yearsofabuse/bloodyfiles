@@ -74,6 +74,11 @@ pub struct NmListView {
 @derive(Copy, Eq)
 pub struct ScrollInfo { size: u32 = 28, mask: u32 = 0x17, min: i32 = 0, max: i32 = 0, page: u32 = 0, pos: i32 = 0, track: i32 = 0 }
 
+/// `NMLVGETINFOTIPW`
+@repr(C)
+@derive(Copy)
+pub struct NmInfoTip { hdr: NmHdr, flags: u32, text: std.ffi.MutPtr<u16>, text_max: i32, item: i32, sub_item: i32, lparam: i64 }
+
 /// `NMHEADERW`
 @repr(C)
 @derive(Copy)
@@ -287,11 +292,13 @@ pub shareable extern service Win {
     fn get_module_handle(name: u64) -> u64 = "GetModuleHandleW"
     fn get_module_file_name(m: u64, @ptr mut buf: [u16], n: u32) -> u32 = "GetModuleFileNameW"
     fn get_system_directory(buf: std.ffi.MutPtr<u16>, n: u32) -> u32 = "GetSystemDirectoryW"
+    fn get_windows_directory(@ptr mut buf: [u16], n: u32) -> u32 = "GetWindowsDirectoryW"
     fn get_temp_path(n: u32, @ptr mut buf: [u16]) -> u32 = "GetTempPathW"
     fn get_tick_count() -> u64 = "GetTickCount64"
     fn sleep(ms: u32) = "Sleep"
     fn get_current_process_id() -> u32 = "GetCurrentProcessId"
     fn get_last_error() -> u32 = "GetLastError"
+    fn set_last_error(e: u32) = "SetLastError"
     fn memory_info(process: u64, mut m: MemoryCounters, n: u32) -> i32 = "K32GetProcessMemoryInfo"
     fn create_act_ctx(ctx: ActCtxW) -> u64 = "CreateActCtxW"
     fn activate_act_ctx(ctx: u64, mut cookie: u64) -> i32 = "ActivateActCtx"
@@ -307,6 +314,10 @@ pub shareable extern service Win {
     fn local_free(p: u64) -> u64 = "LocalFree"
     fn create_file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
     fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn create_mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn release_mutex(h: u64) -> i32 = "ReleaseMutex"
+    fn set_file_pointer(h: u64, to: i64, now: u64, from: u32) -> i32 = "SetFilePointerEx"
+    fn multi_byte_to_wide_char(page: u32, flags: u32, @ptr from: [u8], n: i32, @ptr mut out: [u16], room: i32) -> i32 = "MultiByteToWideChar"
     fn write_file(h: u64, @ptr buf: [u8], n: u32, mut wrote: u32, overlapped: u64) -> i32 = "WriteFile"
     fn create_pipe(mut from: u64, mut to: u64, sec: SecurityFacts, size: u32) -> i32 = "CreatePipe"
     fn peek_pipe(h: u64, buf: u64, n: u32, got: u64, mut ready: u32, left: u64) -> i32 = "PeekNamedPipe"
@@ -351,6 +362,7 @@ pub shareable extern service Win {
     fn access_check(all: u64, token: u64, wanted: u32, map: AccessMap, @ptr mut privileges: [u64], mut n: u32, mut granted: u32, mut ok: i32) -> i32 = "AccessCheck"
     fn lookup_account(system: u64, sid: u64, @ptr mut name: [u16], mut n: u32, @ptr mut domain: [u16], mut d: u32, mut kind: i32) -> i32 = "LookupAccountSidW"
     fn assoc_query(flags: u32, what: i32, @ptr name: [u16], extra: u64, @ptr mut out: [u16], mut n: u32) -> i32 = "AssocQueryStringW"
+    fn assoc_handler(flags: u32, what: i32, @ptr name: [u16], @ptr interface: [u16], @ptr mut out: [u16], mut n: u32) -> i32 = "AssocQueryStringW"
     fn create_directory(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW"
     fn remove_directory(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
     fn get_logical_drives() -> u32 = "GetLogicalDrives"

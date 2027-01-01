@@ -346,13 +346,96 @@ test "keywords match in any order, quotes keep spaces, and * and ? fit whole nam
     assert hits("a", "") && hits("a", " \"\" ") && !hits("", "a") && hits("日本.txt", "日本")
 }
 
+fn spot_in(text: [u8], word: str) -> u64 { find_any_case(text, 0, text.len(), std.bytes.of_str(word)) }
+
+test "words are found in text whatever their case" {
+    let text = std.bytes.of_str("The Budget for 2026, and the BUDGET.exe of [old] things, ends with a pudding")
+    assert spot_in(text, "budget") == 4 && spot_in(text, "budget.exe") == 29 && spot_in(text, "the") == 0 && spot_in(text, "2026") == 15 && spot_in(text, "pudding") == text.len() - 7 && spot_in(text, "g") == 7
+    // `[` and `{` differ in the same bit as `A` and `a`, but aren't the same.
+    assert spot_in(text, "[old]") == 43 && spot_in(text, "{old}") == text.len() && spot_in(text, "puddings") == text.len() && spot_in(text, "") == 0
+    // Wherever it is, also past the last whole 32.
+    for size in [1u64, 5, 31, 32, 33, 64, 100] {
+        for spot in 0..size {
+            let d: Vec<u8> = Vec.filled(size + 3, 'x')
+            d[spot] = 'N'
+            d[spot + 1] = 'e'
+            d[spot + 2] = 'W'
+            assert find_any_case(d, 0, d.len(), std.bytes.of_str("new")) == spot
+            assert find_any_case(d, 0, spot + 2, std.bytes.of_str("new")) == spot + 2
+        }
+    }
+}
+
+test "a preview starts a little before the word" {
+    let d = std.bytes.of_str("one\ntwo\nthree\nfour five\n")
+    assert lines_before(d, 19, 2) == 4 && lines_before(d, 19, 0) == 14 && lines_before(d, 5, 2) == 0 && lines_before(d, 0, 2) == 0 && lines_before(d, 4, 0) == 4
+    // Two long lines above are too much, and so is a long start of its own.
+    let long: Vec<u8> = Vec.filled(1000, 'x')
+    long[399] = '\n'
+    long[150] = '\n'
+    assert lines_before(long, 460, 2) == 400 && lines_before(long, 440, 2) == 151 && lines_before(long, 900, 2) == 840
+    long[840] = 0x82
+    assert lines_before(long, 900, 2) == 841
+}
+
+test "text is told by its bytes" {
+    assert is_utf8(std.bytes.of_str("plain")) && is_utf8(std.bytes.of_str("Käse 日本 😀")) && is_utf8([])
+    // Cut off in the middle of a letter, and in an older code page.
+    assert is_utf8([0x61, 0xC3]) && is_utf8([0xE6, 0x97]) && !is_utf8([0x4B, 0xE4, 0x73, 0x65]) && !is_utf8([0x80])
+    assert utf16_kind([0xFF, 0xFE, 0x61, 0]) == 1 && utf16_kind([0xFE, 0xFF, 0, 0x61]) == 2
+    assert utf16_kind([0x61, 0, 0x62, 0]) == 1 && utf16_kind([0, 0x61, 0, 0x62]) == 2
+    assert utf16_kind([0x4D, 0x5A, 0x90, 0]) == 0 && utf16_kind([0x61, 0x62, 0x63, 0x64]) == 0 && utf16_kind([0xFF, 0xFE]) == 0
+}
+
+fn left(s: str) -> str {
+    let v = std.bytes.of_str(s)
+    strip_markup(mut v)
+    std.text.from_utf8_lossy(v)
+}
+
+test "only the words are left of an Office file" {
+    // Letters can change their looks in the middle of a word.
+    assert left("<?xml version=\"1.0\"?><w:p><w:r><w:t>Bud</w:t></w:r><w:r><w:t xml:space=\"preserve\">get </w:t></w:r></w:p><w:p><w:t>next</w:t></w:p>") == "Budget \nnext\n"
+    assert left("R&amp;D &lt;b&gt; &#228;&#x1F600;&quot;&apos; &nosuch; &") == "R&D <b> ä😀\"' &nosuch; &"
+    // A cell with a number, one with the number of a text, and a formula with its answer.
+    assert left("<row><c r=\"A1\"><v>42</v></c><c r=\"B1\" s=\"1\" t=\"s\"><v>7</v></c><c r=\"C1\" t=\"str\"><f>SUM(A1)</f><v>99</v></c></row>") == "42\n99\n"
+    assert left("<c r=\"A1\"/><c><v>5</v></c>") == "5\n"
+    assert left("<html><head><style>p { top: 0 }</style><title>One</title></head><body><p>Two<br/>three</p><script>if (a < b) {}</script>four</body></html>") == "One\nTwo\nthree\nfour"
+    assert left("no end <w:t") == "no end " && left("") == "" && left("<") == "" && left("<>") == "" && left("&#xFFFFFFFF;&#;") == "&#xFFFFFFFF;&#;"
+}
+
+fn add_part(mut out: Vec<u8>, name: str, how: u64, flags: u64, at: u64) {
+    for n in [(0x0201_4B50u64, 4u64), (20, 2), (20, 2), (flags, 2), (how, 2), (0, 4), (0, 4), (100 + at, 4), (500, 4), (name.len(), 2), (3, 2), (0, 2), (0, 2), (0, 2), (0, 4), (at, 4)] {
+        for k in 0..n.1 { out.push(((n.0 >> (8 * k)) & 0xFF).to_u8()) }
+    }
+    for b in std.bytes.of_str(name) { out.push(b) }
+    for _ in 0..3u64 { out.push(9) }
+}
+
+test "the parts of a zip file are found in its list" {
+    let list: Vec<u8> = []
+    add_part(mut list, "[Content_Types].xml", 8, 0, 0)
+    add_part(mut list, "word/document.xml", 8, 0, 1000)
+    add_part(mut list, "word/media/image1.png", 0, 0, 2000)
+    add_part(mut list, "word/header1.xml", 0, 0, 3000)
+    add_part(mut list, "word/footer1.xml", 8, 1, 4000)
+    let parts = text_parts(list)
+    assert parts.len() == 2 && parts[0].at == 1000 && parts[0].size == 1100 && parts[0].packed && parts[1].at == 3000 && !parts[1].packed
+    // One that's cut off anywhere has fewer, and nothing worse.
+    for n in 0..list.len() { assert text_parts(list[0..n]).len() <= 2 }
+    let end: Vec<u8> = []
+    for n in [(0x1234u64, 2u64), (0x0605_4B50, 4), (0, 4), (5, 2), (5, 2), (list.len(), 4), (9000, 4), (0, 2)] { for k in 0..n.1 { end.push(((n.0 >> (8 * k)) & 0xFF).to_u8()) } }
+    assert zip_list(end, 100_000) == (9000, list.len()) && zip_list(end, 9000) == (0, 0) && zip_list(end[0..10], 100_000) == (0, 0) && zip_list(Vec<u8>.filled(40, 0), 40) == (0, 0)
+    assert has_text("content.xml") && has_text("xl/worksheets/sheet1.xml") && has_text("OEBPS/one.xhtml") && !has_text("docProps/app.xml") && !has_text("word/styles.xml") && !has_text("ppt/media/a.png")
+}
+
 test "a search is kept as a path, and says where it looked" {
-    let s = Search { folder: "C:\\Users\\me", everywhere: false, words: "a|b *.txt" }
+    let s = Search { folder: "C:\\Users\\me", everywhere: false, inside: false, words: "a|b *.txt" }
     let .Some(t) = search_of(s.path()) else { fail NotFound {} }
     assert t.folder == s.folder && !t.everywhere && t.words == s.words && t.where_text() == "in me"
-    let pc = Search { folder: "\\\\nas\\tv", everywhere: true, words: "x" }.path()
+    let pc = Search { folder: "\\\\nas\\tv", everywhere: true, inside: true, words: "x" }.path()
     let .Some(u) = search_of(pc) else { fail NotFound {} }
-    assert u.everywhere && u.folder == "\\\\nas\\tv" && u.where_text() == "on this PC"
+    assert u.everywhere && u.inside && !t.inside && u.folder == "\\\\nas\\tv" && u.where_text() == "on this PC"
     assert search_of("C:\\find").is_none() && search_of("|find|in").is_none() && search_of(PAGE).is_none()
     // It isn't a folder, though it knows the one it came from.
     assert near_folder(s.path()) == "C:\\Users\\me" && shown_folder(s.path()).is_empty() && shown_folder(PAGE).is_empty() && shown_folder("C:\\a") == "C:\\a"

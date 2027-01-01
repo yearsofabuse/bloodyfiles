@@ -309,7 +309,8 @@ fn drag_over(h: u64, keys: u32, at: u64, allowed: u32) -> u32 needs { Win, Shell
         let t = HitTest { x: p.x - l.list.left, y: p.y - l.list.top }
         row = Win.send_hit(ui.list, LVM_HITTEST, 0, mut t)
         // Near the top or bottom, the list scrolls.
-        let step = if p.y > l.list.bottom - ui.px(24) { ui.px(30) } else if t.y < ui.px(58) && t.y > ui.px(30) { -ui.px(30) } else { 0 }
+        let head = if ui.view == VIEW_LIST { ui.px(30) } else { 0 }
+        let step = if p.y > l.list.bottom - ui.px(24) { ui.px(30) } else if t.y < head + ui.px(28) && t.y >= head { -ui.px(30) } else { 0 }
         if step != 0 { let _ = Win.send_message(ui.list, 0x1014, 0, step.to_i64()) }
     }
     let now = Win.get_tick_count()

@@ -39,8 +39,10 @@ pub struct IconJob { hwnd: u64, dir: str, names: Vec<str> }
 
 pub struct IconsDone { dir: str, icons: Vec<(str, i32)> }
 
-pub struct TextJob { hwnd: u64, id: u64, path: str }
-pub struct TextDone { id: u64, text: str }
+/// With words to `find`, the text starts near the first place one of them is at.
+pub struct TextJob { hwnd: u64, id: u64, path: str, find: str }
+/// `line` is the number of the text's first line.
+pub struct TextDone { id: u64, text: str, line: u64 }
 
 /// `COPYDATASTRUCT`
 @repr(C)
@@ -60,7 +62,7 @@ pub shareable extern service Threads {
     fn facts_thread() -> std.ffi.CFn<fn(u64) -> u32>;
 }
 
-/// Reads the first lines of a text file for the preview pane.
+/// Reads some lines of a text file for the preview pane.
 @c_fn("bf_text_thread")
 pub fn text_thread(param: u64) -> u32 {
     let .Some(job) = std.hot.try_box_into_inner<TextJob>(param) else { return 1 }
@@ -68,11 +70,13 @@ pub fn text_thread(param: u64) -> u32 {
         // GENERIC_READ, sharing everything: a preview must never get in another program's way.
         let file = Win.create_file(wide_path(job.path), 0x8000_0000, 7, 0, 3, 0, 0)
         if file == std.u64.MAX { return 1 }
+        let (at, line) = if job.find.is_empty() { (0u64, 1u64) } else { first_place(file, job.find, leaf_name(job.path)) }
+        let _ = Win.set_file_pointer(file, at.to_i64(), 0, 0)
         let buf: Vec<u8> = Vec.filled(8192, 0)
         let got: u32 = 0
         let _ = Win.read_file(file, mut buf, 8192, mut got, 0)
         let _ = Win.close_handle(file)
-        let done = std.hot.box_new_shared<TextDone>(TextDone { id: job.id, text: preview_text(buf[0..got.to_u64()]) })
+        let done = std.hot.box_new_shared<TextDone>(TextDone { id: job.id, text: preview_text(buf[0..got.to_u64()]), line })
         if Win.post_message(job.hwnd, WM_TEXT, done, 0) == 0 { let _ = std.hot.try_box_drop<TextDone>(done) }
     }
     0

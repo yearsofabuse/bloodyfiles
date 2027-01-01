@@ -74,7 +74,14 @@ pub struct Ui {
     icons: u64 = 0
     /// Windows' large icons, for a monitor sharper than the one its small ones were made for.
     big_icons: u64 = 0
+    /// The same, whatever the monitor, for the icon view.
+    large_icons: u64 = 0
     spacer: u64 = 0
+    /// How the list shows files, a `VIEW_` value, and for icons how much room each gets and the empty
+    /// list that sets it.
+    view: i32 = 0
+    tile: Point = Point {}
+    tiles: u64 = 0
     /// The row under the mouse, or -1.
     hot_row: i64 = -1
     dark: bool = false
@@ -106,6 +113,7 @@ pub struct Tab {
     forward: Vec<str>
     key: SortKey
     desc: bool
+    view: i32
 }
 
 @derive(Copy, Eq)
@@ -148,6 +156,9 @@ pub struct Preview {
     width: i32 = 0
     height: i32 = 0
     text: str = ""
+    /// The words that were searched for inside files, and the number of the text's first line.
+    find: str = ""
+    line: u64 = 1
 }
 
 pub struct App {
@@ -185,6 +196,11 @@ pub struct App {
     /// How each folder was last sorted, and the Downloads folder, which can start newest first.
     sorts: Vec<Sorted>
     downloads: str
+    /// The view each folder was last shown in.
+    seen: Vec<Seen>
+    /// For the icon view, and how far Ctrl and the wheel have turned.
+    pictures: Pictures
+    zoomed: i32
     /// The tabs closed last, to open again.
     closed_tabs: Vec<str>
     /// Names to select when the next read arrives.
@@ -411,8 +427,8 @@ pub fn App.thumb(a: App) -> Rect {
     Rect { left: l.bar.left, top, right: l.bar.right, bottom: top + h }
 }
 
-/// Where the thumb can be: beside the rows, below the column titles.
-pub fn App.track(a: App, l: Layout) -> Rect { Rect { top: l.bar.top + a.ui.px(if a.ui.page { 2 } else { 36 }), bottom: l.bar.bottom - a.ui.px(4), ..l.bar } }
+/// Where the thumb can be: beside the rows, below the column titles if there are any.
+pub fn App.track(a: App, l: Layout) -> Rect { Rect { top: l.bar.top + a.ui.px(if a.ui.page { 2 } else if a.ui.view != VIEW_LIST { 4 } else { 36 }), bottom: l.bar.bottom - a.ui.px(4), ..l.bar } }
 
 pub fn App.layout(a: App) -> Layout { layout_of(a.ui, a.width, a.height) }
 
@@ -721,7 +737,12 @@ fn App.paint_tools(mut a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx,
     }
     let pane = Rect { left: row.right - ui.px(34), ..row }
     if pane.left >= x { a.tool(v, pane, CMD_PREVIEW, 0xE90D, "", true, ui.prefs.on(P_PREVIEW), s) }
-    let sort = Rect { left: pane.left - ui.px(94), right: pane.left - ui.px(4), ..row }
+    // In a narrow window the View button loses its name first, and then the Sort button goes.
+    let roomy = pane.left - ui.px(188) > x
+    let view = Rect { left: pane.left - ui.px(if roomy { 94 } else { 38 }), right: pane.left - ui.px(4), ..row }
+    let glyph: u16 = if a.tabs[a.current].view == VIEW_LIST { 0xE8FD } else { 0xF0E2 }
+    if view.left > x { a.tool(v, view, CMD_VIEW, glyph, if roomy { "View" } else { "" }, true, false, s) }
+    let sort = Rect { left: view.left - ui.px(94), right: view.left - ui.px(4), ..row }
     if sort.left > x { a.tool(v, sort, CMD_SORT, 0xE8CB, "Sort", true, false, s) }
 }
 
@@ -846,10 +867,12 @@ fn App.paint_preview(a: App, v: Canvas, area: Rect, s: Skin) needs { Win, Gfx, s
     } else if !p.text.is_empty() {
         v.shape(box, ui.round(8), s.field, s.field_edge)
         let inner = box.inset(ui.px(10), ui.px(8))
+        // What was searched for could be past the edge.
+        let wrap = ui.prefs.on(P_WRAP) || !p.find.is_empty()
         if ui.prefs.on(P_LINE_NUMBERS) {
-            v.words_numbered(ui.mono, p.text, inner, s.dim, s.faint, ui.prefs.on(P_WRAP))
+            v.words_numbered(ui.mono, p.text, p.line, inner, s.dim, s.faint, wrap)
         } else {
-            v.words_plain(ui.mono, p.text, inner, s.dim, ui.prefs.on(P_WRAP))
+            v.words_plain(ui.mono, p.text, inner, s.dim, wrap)
         }
     }
     let empty = p.bitmap == 0 && p.text.is_empty() && !ui.prefs.on(P_PICTURES_SHOWN)
@@ -871,7 +894,8 @@ fn App.search_status(a: App) -> str {
     let shown = a.listing.order.len()
     if a.loading {
         let so_far = if a.listing.found { all } else { 0 }
-        return "Searching… ${format_count(so_far)} found, ${plural(a.looked, "folder", "folders")} checked"
+        let inside = if search_of(a.tabs[a.current].path) is .Some(s) { s.inside } else { false }
+        return "Searching… ${format_count(so_far)} found, ${if inside { plural(a.looked, "file", "files") } else { plural(a.looked, "folder", "folders") }} checked"
     }
     if !a.filter().is_empty() { return "${format_count(shown)} of ${plural(all, "match", "matches")}. Press Enter to search for “${a.query.trim()}”" }
     let out = if a.cut_short { "The first ${format_count(all)} matches" } else { plural(all, "match", "matches") }
