@@ -87,6 +87,10 @@ const CMD_EMPTY: i32 = 41
 /// How files are shown, then List, Icons and Large icons.
 const CMD_SEARCH_INSIDE: i32 = 46
 const CMD_VIEW: i32 = 42
+/// Archives, when WinRAR is installed.
+const CMD_WINRAR: i32 = 47
+const CMD_EXTRACT: i32 = 48
+const CMD_EXTRACT_OWN: i32 = 49
 const CMD_VIEW_LIST: i32 = 43
 /// Then Date, Type and Size.
 const CMD_SORT_NAME: i32 = 30
@@ -640,13 +644,18 @@ fn next_tab(h: u64, back: bool) needs { Win, Threads } {
 
 /// Hands a job to a helper process. The helper says when it's done, for folders we can't watch.
 fn start_job(h: u64, job: Job) needs { Win, std.sys.Fs } {
+    let process = try_job(h, job)
+    if process != 0 { let _ = Win.close_handle(process) }
+}
+
+/// The same, but answers the process. If there's none, it says why and answers 0.
+fn try_job(h: u64, job: Job) -> u64 needs { Win, std.sys.Fs } {
     let process = start_helper(h, job, "")
-    if process != 0 {
-        let _ = Win.close_handle(process)
-        return
+    if process == 0 {
+        let e = Win.get_last_error()
+        warn(h, if e == 0 { "Couldn't write to the temporary folder, so nothing was done." } else { "Windows couldn't start the helper. ${error_text(e)}" })
     }
-    let e = Win.get_last_error()
-    warn(h, if e == 0 { "Couldn't write to the temporary folder, so nothing was done." } else { "Windows couldn't start the helper. ${error_text(e)}" })
+    process
 }
 
 /// The same, but answers the process, or 0. `tag` tells jobs started at the same moment apart.
@@ -1111,6 +1120,12 @@ fn list_menu(h: u64, under: Hit) needs { Win, Gfx, Com, Threads, std.Unsafe, std
             items.push((CMD_TERMINAL, "Open in Ter&minal"))
             items.push((CMD_PIN, "P&in to sidebar"))
         }
+        if !folder && all_archives(paths) && !winrar_program().is_empty() {
+            items.push((0, ""))
+            items.push((CMD_WINRAR, "Open in &WinRAR"))
+            items.push((CMD_EXTRACT, "E&xtract here"))
+            items.push((CMD_EXTRACT_OWN, if paths.len() == 1 { "Extract to its own &folder" } else { "Extract to their own &folders" }))
+        }
         items.push((0, ""))
         items.push((CMD_CUT, "Cu&t\tCtrl+X"))
         items.push((CMD_COPY, "&Copy\tCtrl+C"))
@@ -1156,6 +1171,10 @@ fn run_command(h: u64, id: i32) needs { Win, Gfx, Com, Threads, std.Unsafe, std.
         }
         CMD_PREVIEW => flip(h, P_PREVIEW)
         CMD_OPEN => open_selected(h)
+        CMD_WINRAR | CMD_EXTRACT | CMD_EXTRACT_OWN => {
+            let (paths, _) = selected_paths(h)
+            start_job(h, Job { verb: "winrar", arg: if id == CMD_WINRAR { "open" } else if id == CMD_EXTRACT { "here" } else { "own" }, paths: move paths })
+        }
         CMD_OPEN_TAB => {
             let (paths, folder) = selected_paths(h)
             if folder { open_beside(h, paths[0]) }
@@ -2782,6 +2801,35 @@ pub fn run_window(start: str) -> u8 needs { Win, Gfx, Shell, Threads, Procs, Dro
     let _ = Win.show_window(h, if keep && settings.maximized { 3 } else { 5 })
     focus_files(h)
     pump(h)
+}
+
+/// Waits for a helper while the window goes on working.
+fn pump_until(h: u64, process: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {
+    let m = Msg {}
+    let closed = false
+    loop {
+        let one = process
+        if Win.msg_wait_one(1, mut one, 300, 0x4FF, 4) == 0 {
+            // The main loop has to end too.
+            if closed { Win.post_quit_message(0) }
+            return
+        }
+        let watch = std.hot.try_with_box<App, u64>(state_of(h), { a => a.watch }) ?? 0
+        if watch != 0 && Win.wait_one(watch, 0) == 0 {
+            let _ = Win.find_next_change(watch)
+            refresh_soon(h)
+        }
+        while Win.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            // The window was closed, but the files still have to get across.
+            if m.message == 0x12 {
+                closed = true
+                continue
+            }
+            if !closed && on_key(h, m) { continue }
+            let _ = Win.translate_message(m)
+            let _ = Win.dispatch_message(m)
+        }
+    }
 }
 
 fn pump(h: u64) -> u8 needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {

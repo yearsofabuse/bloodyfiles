@@ -672,6 +672,7 @@ pub fn known_folder(id: Guid) -> Option<str> needs { Win, std.Unsafe } {
 
 /// HKEY_CURRENT_USER
 pub const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+pub const HKLM: u64 = 0xFFFF_FFFF_8000_0002
 
 pub fn reg_dword(key: str, name: str, fallback: u32) -> u32 needs { Win } {
     let v: u32 = 0

@@ -164,6 +164,7 @@ pub shareable extern service Com {
     @indirect fn open_link(f: u64, this: u64, @ptr file: [u16], how: u32) -> i32
     @indirect fn link_path(f: u64, this: u64, @ptr mut buf: [u16], n: i32, data: u64, flags: u32) -> i32
     @indirect fn get_object(f: u64, this: u64, mut out: u64) -> i32
+    @indirect fn get_flag(f: u64, this: u64, mut out: i32) -> i32
     @indirect fn get_name(f: u64, this: u64, kind: u32, mut out: u64) -> i32
 }
 
@@ -217,6 +218,7 @@ pub fn run_job(job: Job, terminal: i32) -> u8 needs { Win, Shell, Com, ShellCall
         "rename" => rename_on_phone(job.paths, job.arg)
         "new-folder" => new_folder_on_phone(job.paths[0], job.arg)
         "open" => open_files(job.paths)
+        "winrar" => use_winrar(job)
         "terminal" => open_terminal(job.arg, terminal)
         "pick" => choose_folder(job)
         // Without asking, as the window has.
@@ -312,6 +314,42 @@ fn say_phone_gone(path: str) needs { Win } {
     let code: u32 = if find_phone(path).is_some() { 3 } else { 1167 }
     let what = if code == 3 { "It isn't on ${phone_steps(path)[0]} any more, or the phone is locked." } else { phone_problem(code, path) }
     let _ = Win.message_box(0, wide(what), wide("bloodyfiles"), 0x1_0030)
+}
+
+/// Where WinRAR is, or an empty text.
+fn winrar_program() -> str needs { Win } {
+    for root in [HKLM, HKCU] {
+        let exe = reg_text_in(root, "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WinRAR.exe", "")
+        if !exe.is_empty() && path_attributes(exe).is_some() { return exe }
+    }
+    ""
+}
+
+/// Opens archives in WinRAR, or has it unpack them one after another: beside each ("here"), or in a folder with
+/// its name ("own"). WinRAR shows how far it is, and asks about files that are there already.
+fn use_winrar(job: Job) -> bool needs { Win, Shell, std.Unsafe } {
+    let exe = winrar_program()
+    if exe.is_empty() { return false }
+    let ok = true
+    for p in job.paths {
+        let dir = parent_path(p) ?? p.clone()
+        let with = match job.arg {
+            "open" => "\"$p\""
+            "own" => "x -ad -- \"$p\""
+            _ => "x -- \"$p\""
+        }
+        // SEE_MASK_NOASYNC and SEE_MASK_NOCLOSEPROCESS
+        let info = ExecInfo {
+            cb: std.mem.size_of<ExecInfo>().to_u32(), mask: 0x140
+            file: wide_static(exe).raw(), params: wide_static(with).raw(), dir: wide_static(dir).raw()
+        }
+        if Shell.execute(mut info) == 0 { ok = false }
+        if info.process != 0 {
+            if job.arg != "open" { let _ = Win.wait_one(info.process, std.u32.MAX) }
+            let _ = Win.close_handle(info.process)
+        }
+    }
+    ok
 }
 
 fn open_files(paths: Vec<str>) -> bool needs { Win, Shell, Com, std.Unsafe } {

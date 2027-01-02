@@ -281,11 +281,13 @@ fn drop_link(file: str, exe: str) needs { Win, Shell, Com, std.Unsafe, std.sys.F
 // The registry, this person's part of it
 // ---------------------------------------------------------------------------------------------
 
-fn reg_text(key: str, name: str) -> str needs { Win } {
+fn reg_text(key: str, name: str) -> str needs { Win } { reg_text_in(HKCU, key, name) }
+
+fn reg_text_in(root: u64, key: str, name: str) -> str needs { Win } {
     let buf: Vec<u16> = Vec.filled(1024, 0)
     let n: u32 = 2048
     // RRF_RT_REG_SZ
-    if Win.reg_get_text(HKCU, wide(key), wide(name), 2, 0, mut buf, mut n) != 0 { "" } else { from_wide(buf) }
+    if Win.reg_get_text(root, wide(key), wide(name), 2, 0, mut buf, mut n) != 0 { "" } else { from_wide(buf) }
 }
 
 fn reg_set(key: str, name: str, value: str) needs { Win } {

@@ -8,7 +8,7 @@
 
 Tabs, icons, search inside files, glass, a preview pane, Android phones and 78 settings, in one 1.2 MB program that uses about 3.5 MB of memory.
 
-[![Version 0.9.0](https://img.shields.io/badge/version-0.9.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
 [![1.2 MB](https://img.shields.io/badge/size-1.2_MB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
@@ -24,7 +24,7 @@ Tabs, icons, search inside files, glass, a preview pane, Android phones and 78 s
 
 ## Small on purpose
 
-| | bloodyfiles 0.9.0 |
+| | bloodyfiles 1.0.0 |
 |:--|--:|
 | Memory in a normal folder | **3.5 MB** |
 | Memory with 600 photos shown as icons | **5 to 11 MB** |
@@ -69,6 +69,7 @@ bloodyfiles.exe "C:\Projects"
 - **Tabs.** Reopen the last one you closed, jump to one by number, or pick up where you left off next time.
 - **List, icons or large icons.** Pictures and videos show what's in them. Hold <kbd>Ctrl</kbd> and turn the mouse wheel to switch. Every folder remembers its view.
 - **Drag and drop.** Works between tabs, folders and other programs. Hold files over a tab and it opens, so you can drop them inside.
+- **WinRAR, if you have it.** Drag files out of an archive into any folder, or right-click one to open it in WinRAR or extract it.
 - **Preview pane.** Pictures, thumbnails and the start of text files, with optional line numbers.
 - **Groups by date.** Today, Yesterday, This week and so on, each of which folds away.
 - **Search by keywords, or go to a path.** One box does both, for this folder or the whole PC, and it can look inside files too. [More below](#search).

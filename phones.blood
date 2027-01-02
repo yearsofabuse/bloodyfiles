@@ -723,15 +723,18 @@ fn still_copied(paths: Vec<str>) -> bool needs { Win, std.Unsafe } {
 }
 
 /// Adds our own list of the files to a data object.
-fn add_phone_files(data: u64, paths: Vec<str>) -> bool needs { Win, Com, std.Unsafe } {
-    let units = wide(std.text.join(paths, "\n"))
+fn add_phone_files(data: u64, paths: Vec<str>) -> bool needs { Win, Com, std.Unsafe } { add_text(data, phone_format(), std.text.join(paths, "\n")) }
+
+/// Adds a text to a data object, in a clipboard format of our own.
+fn add_text(data: u64, format: u32, text: str) -> bool needs { Win, Com, std.Unsafe } {
+    let units = wide(text)
     let mem = Win.global_alloc(2, units.len() * 2)
     if mem == 0 { return false }
     let p = Win.global_lock(mem)
     for i in 0..units.len() { p.write_at(i, units[i]) }
     let _ = Win.global_unlock(mem)
     // The object owns the memory once it takes it.
-    if Com.set_data(method(data, 7), data, FormatEtc { format: phone_format().to_u16() }, StgMedium { kind: 1, data: mem }, 1) < 0 {
+    if Com.set_data(method(data, 7), data, FormatEtc { format: format.to_u16() }, StgMedium { kind: 1, data: mem }, 1) < 0 {
         let _ = Win.global_free(mem)
         return false
     }
@@ -762,7 +765,7 @@ fn works_on_phone(id: i32, top: bool) -> bool {
     match id {
         // Files are only ever copied from a phone. Moving would delete them there, and a pulled cable
         // could then lose some.
-        CMD_CUT | CMD_TERMINAL | CMD_PIN | CMD_NEW_FILE | CMD_LOCATION => false
+        CMD_CUT | CMD_TERMINAL | CMD_PIN | CMD_NEW_FILE | CMD_LOCATION | CMD_WINRAR | CMD_EXTRACT | CMD_EXTRACT_OWN => false
         CMD_NEW | CMD_NEW_FOLDER | CMD_COPY | CMD_PASTE | CMD_RENAME | CMD_DELETE | CMD_MORE | CMD_PROPERTIES => !top
         _ => true
     }

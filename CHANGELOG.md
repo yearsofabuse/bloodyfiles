@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0 (2027-01-01)
+
+- Fixed files not arriving when you drag them out of WinRAR, or any other program that unpacks them only for the drag. bloodyfiles copied them in the background, and by then the program had deleted them. It waits for the copy to finish now
+- With WinRAR installed, right-click an archive for Open in WinRAR, Extract here and Extract to its own folder. Before, that took Windows' full menu
+- Dropping files with the right mouse button always asks whether to copy or move them, even when Windows reports the wrong button at the start of the drag
+
 ## 0.9.0 (2027-01-01)
 
 - Folders that other apps open can show up in bloodyfiles, like Browse local files in Steam. Turn it on with "Open folders from other apps here" in Settings, or in the installer. It's off at first, and turning it off or removing bloodyfiles puts File Explorer back

@@ -38,6 +38,8 @@ pub const DROP_MOVE: u32 = 2
 const CLSID_DRAG_HELPER: Guid = Guid { a: 0x4657278A, b: 0x411B, c: 0x11D2, d: [0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0] }
 const IID_DROP_HELPER: Guid = Guid { a: 0x4657278B, b: 0x411B, c: 0x11D2, d: [0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0] }
 const IID_DATA_OBJECT: Guid = Guid { a: 0x0000010E, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+/// `IDataObjectAsyncCapability`
+const IID_LATER: Guid = Guid { a: 0x3D8B0590, b: 0xF691, c: 0x11D2, d: [0x8E, 0xA9, 0x00, 0x60, 0x97, 0xDF, 0x5B, 0xD4] }
 const IID_DROP_TARGET: Guid = Guid { a: 0x00000122, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
 
 /// The methods of our `IDropTarget`, in the order COM wants them.
@@ -103,6 +105,7 @@ fn drag_out(h: u64) needs { Win, Shell, Com, Threads, std.Unsafe } {
     let data: u64 = 0
     let made = names.len() > 0 && Shell.create_data(folder, names.len().to_u32(), names, 0, IID_DATA_OBJECT, mut data) >= 0
     if made {
+        let _ = add_text(data, own_format(), "1")
         let effect: u32 = 0
         // Copy, move or make a shortcut. If the other program answers "moved", it has done that
         // itself, so nothing is ever deleted here.
@@ -244,7 +247,14 @@ pub fn drop_commit(this: u64, data: u64, keys: u32, at: u64, effect: u64) -> i32
         }
         if e != 0 && drag.paths.len() > 0 {
             let verb = if dest == BIN { "recycle" } else if e == DROP_MOVE { "move" } else { "copy" }
-            start_job(h, Job { verb: move verb, arg: if dest == BIN { "" } else { dest.clone() }, paths: drag.paths.clone() })
+            let brief = !phone && goes_after_drop(data, drag.paths)
+            // Some programs only unpack the files once they're asked for after the drop.
+            let now: Vec<str> = if brief { dragged_paths(data) } else { [] }
+            let process = try_job(h, Job { verb: move verb, arg: if dest == BIN { "" } else { dest.clone() }, paths: if now.len() > 0 { move now } else { drag.paths.clone() } })
+            if process != 0 {
+                if brief { pump_until(h, process) }
+                let _ = Win.close_handle(process)
+            }
         }
         // Our helper does the moving. Answering "moved" would tell the other program to delete the
         // originals, perhaps before they're safely across.
@@ -336,6 +346,8 @@ fn drag_over(h: u64, keys: u32, at: u64, allowed: u32) -> u32 needs { Win, Shell
             _ => .None
         }
     }
+    // What Windows says when a drag comes in can be a moment old.
+    if (keys & 3) == 1 || (keys & 3) == 2 { a.drag.right_button = (keys & 2) != 0 }
     let dest = a.drop_path(drop)
     let effect = if a.drag.other {
         if dest.is_empty() || dest == BIN || is_phone(dest) { 0 } else { allowed & DROP_COPY }
@@ -437,6 +449,30 @@ fn dragged_paths(data: u64) -> Vec<str> needs { Win, Shell, Com, std.Unsafe } {
     Shell.release_medium(mut medium)
     out
 }
+
+/// Whether the files may be gone as soon as the drop is over. WinRAR, 7-Zip and others unpack to a temporary
+/// folder and clear it then. A program whose files stay says that copying may go on in the background.
+fn goes_after_drop(data: u64, paths: Vec<str>) -> bool needs { Win, Com, std.Unsafe } {
+    if Com.query_data(method(data, 5), data, FormatEtc { format: own_format().to_u16() }) == 0 { return false }
+    if is_in_folder(paths, clean_path(temp_dir()) ?? "") { return true }
+    let later: u64 = 0
+    if Com.query(method(data, 0), data, IID_LATER, mut later) < 0 || later == 0 { return true }
+    let allowed: i32 = 0
+    let said = Com.get_flag(method(later, 4), later, mut allowed)
+    release(later)
+    said < 0 || allowed == 0
+}
+
+/// Whether any of these is somewhere inside a folder.
+pub fn is_in_folder(paths: Vec<str>, folder: str) -> bool {
+    if folder.is_empty() { return false }
+    let start = "${std.text.ascii_lower_str(folder)}\\"
+    for p in paths { if std.text.ascii_lower_str(p).starts_with(start) { return true } }
+    false
+}
+
+/// The clipboard format that says files were dragged from a bloodyfiles window.
+fn own_format() -> u32 needs { Win } { Win.register_clipboard_format(wide("bloodyfiles files")) }
 
 /// The paths in an `HDROP`, which the clipboard uses too.
 fn files_in(drop: u64) -> Vec<str> needs { Win } {

@@ -591,6 +591,14 @@ pub fn extension_of(name: str) -> str {
     if dot == 0 { "" } else { std.text.ascii_lower_str(sub(name, dot + 1, name.len())) }
 }
 
+/// Whether these are all archives that WinRAR can open. More than 15 at once would be a mistake.
+pub fn all_archives(paths: Vec<str>) -> bool {
+    if paths.len() == 0 || paths.len() > 15 { return false }
+    let known: Vec<str> = ["zip", "zipx", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "lz", "lzh", "lha", "arj", "cab", "iso", "jar", "z"]
+    for p in paths { if !known.contains(extension_of(leaf_name(p))) { return false } }
+    true
+}
+
 /// Whether the preview pane should show this file as text.
 pub fn is_text_name(name: str) -> bool {
     let at = name.rfind(".") ?? return false

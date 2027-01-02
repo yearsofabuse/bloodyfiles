@@ -690,6 +690,17 @@ test "the installer makes a folder of its own in the one that's picked" {
     assert install_folder("D:\\Apps\\BloodyFiles") == "D:\\Apps\\BloodyFiles"
 }
 
+test "WinRAR is offered for archives and nothing else" {
+    assert all_archives(["C:\\a\\Photos.ZIP"]) && all_archives(["C:\\a.rar", "D:\\b.tar.gz", "D:\\c.7z"])
+    for other in ["C:\\a.txt", "C:\\zip", "C:\\.zip", "C:\\a.zip.txt", "C:\\a.docx"] { assert !all_archives([other.clone()]) && !all_archives(["C:\\a.zip", other.clone()]) }
+    assert !all_archives([])
+}
+
+test "files in the temporary folder are told apart" {
+    assert is_in_folder(["C:\\Temp\\Rar$1\\a.txt"], "c:\\temp") && is_in_folder(["D:\\a", "C:\\TEMP\\b"], "C:\\Temp")
+    assert !is_in_folder(["C:\\Temporary\\a"], "C:\\Temp") && !is_in_folder(["C:\\Temp"], "C:\\Temp") && !is_in_folder(["C:\\a"], "")
+}
+
 test "only bloodyfiles' own command for folders is taken back" {
     assert is_own_command("\"C:\\Apps\\BloodyFiles\\bloodyfiles.exe\" \"%1\"")
     for other in ["", "\"C:\\Apps\\Other\\other.exe\" \"%1\"", "explorer.exe \"C:\\bloodyfiles.exe.txt\"", "\"C:\\notbloodyfiles.exe\" \"%1\""] { assert !is_own_command(other) }

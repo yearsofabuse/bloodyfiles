@@ -92,6 +92,9 @@ fn menu_glyph(id: i32) -> u16 {
         CMD_OPEN => 0xE8E5
         CMD_OPEN_TAB => 0xE8A7
         CMD_LOCATION => 0xE838
+        CMD_WINRAR => 0xE7B8
+        CMD_EXTRACT => 0xE896
+        CMD_EXTRACT_OWN => 0xE8DE
         CMD_TERMINAL => 0xE756
         CMD_CUT => 0xE8C6
         CMD_COPY => 0xE8C8
