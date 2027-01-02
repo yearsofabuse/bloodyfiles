@@ -89,6 +89,8 @@ pub const PREF_COUNT: u64 = 78
 pub const B_START_FOLDER: u64 = 100
 pub const B_OPEN_FILE: u64 = 101
 pub const B_RESET_ALL: u64 = 102
+/// A switch that Windows keeps, not the settings file: whether other programs' folders open here.
+pub const B_DEFAULT: u64 = 103
 pub const NO_ID: u64 = 999
 
 // What has to be redone when a setting changes.
@@ -175,6 +177,7 @@ pub fn specs() -> Vec<Spec> {
     let out: Vec<Spec> = [
         choice(0, P_START, "start", 0xE7E8, "When bloodyfiles opens", "What it shows first, unless you opened it on a folder.", ["Home folder", "Where you left off", "A folder you choose"], 0, E_NONE)
         Spec { id: B_START_FOLDER, key: "", page: 0, icon: 0xE838, title: "Folder to start in", note: "", control: .Folder, start: 0, effect: 0 }
+        switch(0, B_DEFAULT, "", 0xE8DA, "Open folders from other apps here", "Like Browse local files in Steam. Show in folder buttons still use File Explorer.", 0, E_NONE)
         switch(0, P_KEEP_SIZE, "keep_size", 0xE740, "Remember the window's size", "Open as big as you left it, and maximized if it was.", 1, E_NONE)
         switch(0, P_TITLE_PATH, "title_path", 0xE8E5, "Full path in the window's title", "Shown on the taskbar and in Alt+Tab.", 0, E_NONE)
         switch(0, P_TIPS, "tips", 0xE897, "Tips", "Say what a button does when the pointer rests on it.", 1, E_NONE)

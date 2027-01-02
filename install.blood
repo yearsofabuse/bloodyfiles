@@ -20,6 +20,8 @@ pub struct Choices {
     start: bool = true
     desktop: bool = false
     menu: bool = true
+    /// Folders that other programs ask for open in bloodyfiles.
+    folders: bool = false
 }
 
 /// Whether a program with this name opens the installer. A browser may have added a number to it.
@@ -36,6 +38,48 @@ pub fn menu_keys() -> Vec<(str, str)> {
     [("Software\\Classes\\Directory\\shell\\bloodyfiles", "%1"), ("Software\\Classes\\Directory\\Background\\shell\\bloodyfiles", "%V"), ("Software\\Classes\\Drive\\shell\\bloodyfiles", "%1")]
 }
 
+/// Where Windows looks for what opens a folder and a drive. Nobody's own part has anything here at first, and
+/// then it's File Explorer.
+fn folder_keys() -> Vec<str> { ["Software\\Classes\\Directory\\shell", "Software\\Classes\\Drive\\shell"] }
+
+/// Whether a command is bloodyfiles', wherever that copy of it is.
+pub fn is_own_command(command: str) -> bool { std.text.ascii_lower_str(command).contains("\\$PROGRAM\"") }
+
+/// Whether folders that other programs open show up in bloodyfiles.
+fn opens_folders() -> bool needs { Win } { is_own_command(reg_text("${folder_keys()[0]}\\open\\command", "")) }
+
+/// Has Windows use this program when another one asks it to open a folder, or File Explorer again if it's empty.
+/// What someone else put there stays when it's taken back. Double-clicks, menus and "Show in folder" go by
+/// the usual action of a folder, and that's left alone: "Show in folder" makes a program wait 20 seconds for
+/// File Explorer if anything else opens.
+fn open_folders_with(exe: str) needs { Win } {
+    let changed = false
+    for key in folder_keys() {
+        for verb in ["open", "explore"] {
+            let own = "$key\\$verb"
+            if !exe.is_empty() {
+                reg_set("$own\\command", "", "\"$exe\" \"%1\"")
+                // Only for programs, so menus keep their own "Open".
+                reg_set(own, "ProgrammaticAccessOnly", "")
+                changed = true
+            } else if is_own_command(reg_text("$own\\command", "")) {
+                let _ = Win.reg_delete_tree(HKCU, wide(own))
+                changed = true
+            }
+        }
+    }
+    // SHCNE_ASSOCCHANGED
+    if changed { Win.say_changed(0x800_0000, 0, 0, 0) }
+}
+
+/// The copy that's installed, or an empty text.
+fn installed_program() -> str needs { Win } {
+    let folder = reg_text(APP_KEY, "InstallLocation")
+    if folder.is_empty() { return "" }
+    let exe = join_path(folder, PROGRAM)
+    if path_attributes(exe).is_some() { exe } else { "" }
+}
+
 /// The version that's installed, or an empty text.
 fn installed_version() -> str needs { Win } { reg_text(APP_KEY, "DisplayVersion") }
 
@@ -47,7 +91,7 @@ fn usual_choices() -> Choices needs { Win, Shell, Com, std.Unsafe, std.sys.Fs } 
         return Choices { folder: join_path(join_path(base, "Programs"), "bloodyfiles") }
     }
     let exe = join_path(folder, PROGRAM)
-    Choices { start: links_to(link_file(START_MENU_FOLDER), exe), desktop: links_to(link_file(DESKTOP_FOLDER), exe), menu: !reg_text(menu_keys()[0].0, "").is_empty(), folder }
+    Choices { start: links_to(link_file(START_MENU_FOLDER), exe), desktop: links_to(link_file(DESKTOP_FOLDER), exe), menu: !reg_text(menu_keys()[0].0, "").is_empty(), folders: opens_folders(), folder }
 }
 
 /// Installs it, or puts this version in the place of another. Answers what went wrong, or an empty text.
@@ -85,6 +129,7 @@ fn install(c: Choices) -> str needs { Win, Shell, Com, std.Unsafe, std.sys.Fs } 
             let _ = Win.reg_delete_tree(HKCU, wide(key))
         }
     }
+    open_folders_with(if c.folders { exe } else { "" })
     ""
 }
 
@@ -128,6 +173,7 @@ fn uninstall(with_settings: bool) -> str needs { Win, Shell, Com, std.Unsafe, st
     // An open window would write its settings again.
     close_windows_of(join_path(folder, PROGRAM))
     for (key, _) in menu_keys() { let _ = Win.reg_delete_tree(HKCU, wide(key)) }
+    open_folders_with("")
     let _ = Win.reg_delete_tree(HKCU, wide(RUN_KEY))
     if with_settings {
         let _ = try std.sys.Fs.remove(join_path(folder, "settings.txt"))

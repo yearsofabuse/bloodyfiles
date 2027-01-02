@@ -1,7 +1,7 @@
 /// bloodyfiles: a small, native Windows file explorer.
 Package {
     name: "bloodyfiles"
-    version: "0.8.0"
+    version: "0.9.0"
     entry: "bloodyfiles.main"
     windows: Windows { icon: "bloodyfiles.ico", product: "bloodyfiles", description: "bloodyfiles file explorer" }
     ffi: .Some { value: Ffi {
@@ -181,6 +181,7 @@ Package {
             "RemoveDirectoryW",
             "SHBindToObject",
             "SHBindToParent",
+            "SHChangeNotify",
             "SHCreateDataObject",
             "SHCreateItemFromIDList",
             "SHCreateItemFromParsingName",

@@ -241,7 +241,7 @@ test "every setting has a place, a name and a sound default" {
         assert s.allow(s.start) == s.start && s.allow(-1) == s.start && s.allow(99) == s.start
     }
     assert ids.len() == PREF_COUNT
-    for id in [B_START_FOLDER, B_OPEN_FILE, B_RESET_ALL, P_WATCH] { assert spec_of(id).is_some() }
+    for id in [B_START_FOLDER, B_OPEN_FILE, B_RESET_ALL, B_DEFAULT, P_WATCH] { assert spec_of(id).is_some() }
 }
 
 test "every setting comes back as it was written, whatever it's set to" {
@@ -690,11 +690,16 @@ test "the installer makes a folder of its own in the one that's picked" {
     assert install_folder("D:\\Apps\\BloodyFiles") == "D:\\Apps\\BloodyFiles"
 }
 
+test "only bloodyfiles' own command for folders is taken back" {
+    assert is_own_command("\"C:\\Apps\\BloodyFiles\\bloodyfiles.exe\" \"%1\"")
+    for other in ["", "\"C:\\Apps\\Other\\other.exe\" \"%1\"", "explorer.exe \"C:\\bloodyfiles.exe.txt\"", "\"C:\\notbloodyfiles.exe\" \"%1\""] { assert !is_own_command(other) }
+}
+
 test "the installer's window says what it's about to do and what it did" {
     let p = Setup { choices: Choices { folder: "D:\\bloodyfiles" } }
-    assert p.label(.Go) == "Install" && p.subtitle() == "Version $VERSION" && p.parts().len() == 4
+    assert p.label(.Go) == "Install" && p.subtitle() == "Version $VERSION" && p.parts().len() == 5
     p.open = true
-    assert p.parts().len() == 5 && p.words() == "bloodyfiles is open. Its windows will close."
+    assert p.parts().len() == 6 && p.words() == "bloodyfiles is open. Its windows will close."
     p.was = VERSION
     assert p.label(.Go) == "Install again" && p.subtitle() == "Version $VERSION"
     p.was = "0.1.0"

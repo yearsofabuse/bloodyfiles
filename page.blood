@@ -6,7 +6,7 @@ namespace bloodyfiles
 /// The path of a tab that shows Settings. No folder's path looks like it.
 pub const PAGE: str = "|settings"
 
-pub const VERSION: str = "0.8.0"
+pub const VERSION: str = "0.9.0"
 
 pub struct Page {
     /// Which page is open, as a place in `page_list`.
@@ -303,7 +303,7 @@ fn App.paint_item(a: App, v: Canvas, it: Item, s: Skin) needs { Win, Gfx, std.Un
     }
     match it.spec.control {
         .Switch => {
-            let on = ui.prefs.on(id)
+            let on = if id == B_DEFAULT { opens_folders() } else { ui.prefs.on(id) }
             v.text(ui.small, if on { "On" } else { "Off" }, Rect { left: spot.left - ui.px(36), right: spot.left - ui.px(9), ..line }, s.dim, DT_RIGHT)
             v.switch(ui, spot, on, s)
         }
@@ -523,6 +523,10 @@ fn press_setting(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, st
             pick_folder(h)
             return
         }
+        B_DEFAULT => {
+            switch_default(h)
+            return
+        }
         B_OPEN_FILE => {
             save_prefs(h)
             let file = settings_file()
@@ -536,6 +540,7 @@ fn press_setting(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, st
                 a.start_folder = ""
                 true
             })
+            open_folders_with("")
             save_prefs(h)
             apply(h, E_LOOK | E_ROWS | E_PLACES | E_PREVIEW)
             return
@@ -560,6 +565,20 @@ fn press_setting(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, st
         }
         _ => {}
     }
+}
+
+/// Only for the copy that's installed: removing it also puts File Explorer back. Without that, a program that
+/// was simply deleted would leave Windows with nothing to open folders with.
+fn switch_default(h: u64) needs { Win } {
+    let on = !opens_folders()
+    let exe = installed_program()
+    if on && exe.is_empty() {
+        warn(h, "Install bloodyfiles first, with bloodyfiles-setup.exe. Then Windows can go back to File Explorer by itself when you remove it.")
+        return
+    }
+    open_folders_with(if on { exe } else { "" })
+    if opens_folders() != on { warn(h, "Windows didn't take the change.") }
+    redraw(h)
 }
 
 fn undo_setting(h: u64, id: u64) needs { Win, Gfx, Com, Threads, std.Unsafe, std.sys.Fs } {

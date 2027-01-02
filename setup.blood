@@ -16,6 +16,7 @@ pub enum Spot {
     Start
     Desktop
     RightClick
+    Default
     Settings
     /// A few words, over several lines.
     Words
@@ -50,7 +51,7 @@ pub struct Setup {
 pub fn Setup.parts(p: Setup) -> Vec<Spot> {
     if p.stage != .Ask { return [.Words] }
     if p.removing { return [.Words, .Settings] }
-    let out: Vec<Spot> = [.Folder, .Start, .Desktop, .RightClick]
+    let out: Vec<Spot> = [.Folder, .Start, .Desktop, .RightClick, .Default]
     if p.open { out.push(.Words) }
     out
 }
@@ -91,6 +92,7 @@ pub fn Setup.label(p: Setup, s: Spot) -> str {
         .Start => "Start menu"
         .Desktop => "Desktop shortcut"
         .RightClick => "“Open in bloodyfiles” in folders' right-click menu"
+        .Default => "Open folders from other apps in bloodyfiles"
         .Settings => "Delete my settings too"
         .Go => match p.stage {
             .Ask => if p.removing { "Remove" } else if p.was.is_empty() { "Install" } else if p.was == VERSION { "Install again" } else { "Update" }
@@ -107,12 +109,13 @@ fn Setup.is_on(p: Setup, s: Spot) -> bool {
         .Start => p.choices.start
         .Desktop => p.choices.desktop
         .RightClick => p.choices.menu
+        .Default => p.choices.folders
         .Settings => p.with_settings
         _ => false
     }
 }
 
-fn is_choice(s: Spot) -> bool { s == .Start || s == .Desktop || s == .RightClick || s == .Settings }
+fn is_choice(s: Spot) -> bool { s == .Start || s == .Desktop || s == .RightClick || s == .Default || s == .Settings }
 
 // ---------------------------------------------------------------------------------------------
 // How it's drawn
@@ -393,12 +396,13 @@ fn setup_key(h: u64, k: u64) needs { Win, Gfx, Shell, Com, std.Unsafe, std.sys.F
 fn press_setup(h: u64, s: Spot) needs { Win, Gfx, Shell, Com, std.Unsafe, std.sys.Fs } {
     match s {
         .Close => { let _ = Win.post_message(h, 0x10, 0, 0) }
-        .Start | .Desktop | .RightClick | .Settings => {
+        .Start | .Desktop | .RightClick | .Default | .Settings => {
             let _ = std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p =>
                 match s {
                     .Start => { p.choices.start = !p.choices.start }
                     .Desktop => { p.choices.desktop = !p.choices.desktop }
                     .RightClick => { p.choices.menu = !p.choices.menu }
+                    .Default => { p.choices.folders = !p.choices.folders }
                     _ => { p.with_settings = !p.with_settings }
                 }
                 true

@@ -503,6 +503,7 @@ pub shareable extern service Win {
 
     // Shell and theme
     fn sh_get_file_info(@ptr path: [u16], attrs: u32, mut info: ShFileInfoW, cb: u32, flags: u32) -> u64 = "SHGetFileInfoW"
+    fn say_changed(event: i32, flags: u32, a: u64, b: u64) = "SHChangeNotify"
     fn query_bin(root: u64, mut facts: BinFacts) -> i32 = "SHQueryRecycleBinW"
     fn sh_get_known_folder(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath"
     fn co_task_mem_alloc(n: u64) -> u64 = "CoTaskMemAlloc"

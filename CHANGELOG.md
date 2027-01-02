@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0 (2027-01-01)
+
+- Folders that other apps open can show up in bloodyfiles, like Browse local files in Steam. Turn it on with "Open folders from other apps here" in Settings, or in the installer. It's off at first, and turning it off or removing bloodyfiles puts File Explorer back
+
 ## 0.8.0 (2027-01-01)
 
 - Icon view, in two sizes, with thumbnails of pictures, videos and anything else Windows has one for. Switch with the new View button, Ctrl and the mouse wheel, or Ctrl+Shift+2, 3 and 6. Every folder remembers its view, and a new setting picks the one they start with

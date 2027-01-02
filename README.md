@@ -8,7 +8,7 @@
 
 Tabs, icons, search inside files, glass, a preview pane, Android phones and 78 settings, in one 1.2 MB program that uses about 3.5 MB of memory.
 
-[![Version 0.8.0](https://img.shields.io/badge/version-0.8.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 0.9.0](https://img.shields.io/badge/version-0.9.0-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
 [![1.2 MB](https://img.shields.io/badge/size-1.2_MB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
@@ -24,7 +24,7 @@ Tabs, icons, search inside files, glass, a preview pane, Android phones and 78 s
 
 ## Small on purpose
 
-| | bloodyfiles 0.8.0 |
+| | bloodyfiles 0.9.0 |
 |:--|--:|
 | Memory in a normal folder | **3.5 MB** |
 | Memory with 600 photos shown as icons | **5 to 11 MB** |
@@ -45,10 +45,10 @@ The [latest release](../../releases/latest) has two downloads. Pick one:
 
 | Download | What it does |
 |:--|:--|
-| `bloodyfiles-setup.exe` | Installs bloodyfiles, or updates the version you have. It can add a Start menu entry, a desktop shortcut and **Open in bloodyfiles** to the right-click menu of folders. |
+| `bloodyfiles-setup.exe` | Installs bloodyfiles, or updates the version you have. It can add a Start menu entry, a desktop shortcut and **Open in bloodyfiles** to the right-click menu of folders, and open folders from other apps. |
 | `bloodyfiles.exe` | Runs from any folder, with nothing to install. |
 
-<img src="docs/images/installer.png" width="440" alt="The installer, with the folder it installs to and switches for the Start menu, a desktop shortcut and the right-click menu">
+<img src="docs/images/installer.png" width="440" alt="The installer, with the folder it installs to and switches for the Start menu, a desktop shortcut, the right-click menu and folders from other apps">
 
 It installs for your account only, so it never asks for administrator rights. To remove it, go to **Settings > Apps > Installed apps** in Windows. Your files stay as they are, and you choose whether your settings go too.
 
@@ -128,7 +128,7 @@ Press <kbd>Ctrl</kbd> + <kbd>,</kbd>. There are 78 settings on 12 pages, a searc
 
 | Page | What you can change |
 |:--|:--|
-| **General** | What opens first, window size, tips |
+| **General** | What opens first, folders from other apps, window size, tips |
 | **Appearance** | Theme, background, accent color, corners, font, size from 80% to 150% |
 | **Layout** | Toolbar, status bar, row height, scroll bar, sidebar width |
 | **Sidebar** | Which folders and drives show, free space |
@@ -217,7 +217,7 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 - Whole-PC searches skip network drives and discs, and Windows' own protected folders unless you show those.
 - Phones have only been tested with a USB drive standing in for one, not with a real phone yet. If yours doesn't work, [open an issue](../../issues/new/choose) and say which one it is.
 - Files are copied to and from a phone, never moved. They show as icons without thumbnails. Search doesn't look inside a phone's folders, and dragging from a phone only works within bloodyfiles.
-- It doesn't replace File Explorer as the default. Both work side by side.
+- It works side by side with File Explorer. To have apps like Steam open folders here, install it and turn on **Open folders from other apps here** in Settings. Double-clicked folders on the desktop, <kbd>Win</kbd> + <kbd>E</kbd> and **Show in folder** buttons still use File Explorer. Turning it off or removing bloodyfiles puts everything back.
 - Windows 10 and setups with several monitors haven't been tested.
 
 ## Thanks
