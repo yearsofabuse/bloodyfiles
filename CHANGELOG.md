@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1 (2027-01-01)
+
+- Fixed icons showing as empty boxes on Windows 10, which doesn't have the font they came from. It uses Windows 10's own icons and text font there now
+- Fixed a black box behind the minimize, maximize and close buttons on Windows 10
+
 ## 1.0.0 (2027-01-01)
 
 - Fixed files not arriving when you drag them out of WinRAR, or any other program that unpacks them only for the drag. bloodyfiles copied them in the background, and by then the program had deleted them. It waits for the copy to finish now

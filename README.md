@@ -8,7 +8,7 @@
 
 Tabs, icons, search inside files, glass, a preview pane, Android phones and 78 settings, in one 1.2 MB program that uses about 3.5 MB of memory.
 
-[![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-e5484d?style=flat-square)](CHANGELOG.md)
+[![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-e5484d?style=flat-square)](CHANGELOG.md)
 [![Windows 11, 64-bit](https://img.shields.io/badge/Windows_11-64--bit-0078d4?style=flat-square)](#install)
 [![1.2 MB](https://img.shields.io/badge/size-1.2_MB-2ea043?style=flat-square)](#small-on-purpose)
 [![Written in Blood 0.0.28](https://img.shields.io/badge/Blood-0.0.28-8b1a2b?style=flat-square)](https://github.com/anomalyco/blood)
@@ -24,7 +24,7 @@ Tabs, icons, search inside files, glass, a preview pane, Android phones and 78 s
 
 ## Small on purpose
 
-| | bloodyfiles 1.0.0 |
+| | bloodyfiles 1.0.1 |
 |:--|--:|
 | Memory in a normal folder | **3.5 MB** |
 | Memory with 600 photos shown as icons | **5 to 11 MB** |
@@ -219,7 +219,8 @@ bloodyfiles talks to Win32 directly, with no UI framework and no browser engine.
 - Phones have only been tested with a USB drive standing in for one, not with a real phone yet. If yours doesn't work, [open an issue](../../issues/new/choose) and say which one it is.
 - Files are copied to and from a phone, never moved. They show as icons without thumbnails. Search doesn't look inside a phone's folders, and dragging from a phone only works within bloodyfiles.
 - It works side by side with File Explorer. To have apps like Steam open folders here, install it and turn on **Open folders from other apps here** in Settings. Double-clicked folders on the desktop, <kbd>Win</kbd> + <kbd>E</kbd> and **Show in folder** buttons still use File Explorer. Turning it off or removing bloodyfiles puts everything back.
-- Windows 10 and setups with several monitors haven't been tested.
+- It's made for Windows 11. On Windows 10 it has plain backgrounds, as glass and Mica need Windows 11, and it's had little testing there.
+- Setups with several monitors haven't been tested.
 
 ## Thanks
 

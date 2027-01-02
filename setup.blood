@@ -265,7 +265,7 @@ pub fn run_setup(removing: bool, quiet: bool) -> u8 needs { Win, Gfx, Shell, Com
 fn dress_setup(w: u64) needs { Win, Gfx, std.Unsafe, std.sys.Fs } {
     let prefs = load_settings().prefs
     let dark = wants_dark(prefs)
-    let ui = Ui { main: w, prefs, dark, dpi: scaled_dpi(w, prefs), system_accent: windows_accent(), glass: dress_frame(w, prefs, dark) }
+    let ui = Ui { main: w, prefs, dark, dpi: scaled_dpi(w, prefs), system_accent: windows_accent(), glass: dress_frame(w, prefs, dark), own_buttons: needs_buttons(w) }
     ui.load_fonts(w)
     let old = std.hot.try_with_box_mut<Setup, Ui>(state_of(w), { p =>
         let was = p.ui
@@ -305,7 +305,12 @@ fn on_setup_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, She
             let _ = Win.screen_to_client(h, mut at)
             return if setup_spot(h, at.x, at.y) == .None { 2 } else { 1 }
         }
+        0x00A0 => {
+            setup_frame(h, w)
+            return Win.def_window_proc(h, m, w, l)
+        }
         0x02A2 => {
+            setup_frame(h, 0)
             let answer: i64 = 0
             if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
             return Win.def_window_proc(h, m, w, l)
@@ -333,6 +338,10 @@ fn on_setup_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, She
 }
 
 fn setup_spot(h: u64, x: i32, y: i32) -> Spot needs { Win } { std.hot.try_with_box<Setup, Spot>(state_of(h), { p => p.hit(x, y) }) ?? .None }
+
+fn setup_frame(h: u64, hit: u64) needs { Win } {
+    if std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p => p.ui.point_button(h, hit) }) ?? false { redraw(h) }
+}
 
 fn point_setup(h: u64, s: Spot) needs { Win } {
     let changed = std.hot.try_with_box_mut<Setup, bool>(state_of(h), { p =>
@@ -362,7 +371,7 @@ fn paint_setup(h: u64) needs { Win, Gfx, std.Unsafe } {
                 v.clear(area, s.base)
                 if ui.glass { v.clear_around(close, ui.px(64), s.base) }
             }
-            if !close.is_empty() { v.clear(close, 0) }
+            v.frame_buttons(ui, close, [(8, 0xE921), (0, 0xE922), (20, 0xE8BB)], s)
             let _ = std.hot.try_with_box<Setup, bool>(state_of(h), { p =>
                 p.paint(v)
                 true

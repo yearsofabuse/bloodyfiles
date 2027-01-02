@@ -103,6 +103,10 @@ pub struct Ui {
     /// Windows draws the minimise, maximise and close buttons in this corner.
     caption_width: i32 = 0
     caption_height: i32 = 0
+    /// Windows 10 can't draw them in our color, so there we draw over them. Windows still does what they say.
+    own_buttons: bool = false
+    /// The one the mouse is on, as WM_NCHITTEST calls it: 8, 9 or 20.
+    hot_button: u64 = 0
     /// How much of the window's top is off the screen, which only happens when it's maximized.
     over: i32 = 0
 }
@@ -614,8 +618,26 @@ fn App.paint_tabs(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, s
     a.paint_state(v, add, ui.pill(add.height()), .NewTab, false, s)
     v.glyph(ui.tiny_glyphs, 0xE710, add, s.text)
     a.top_hits.push(HitBox { rect: add, hit: .NewTab })
-    // Windows' own buttons show through here.
-    v.clear(Rect { left: l.tabs.right - ui.caption_width, right: l.tabs.right, bottom: ui.caption_height }, 0)
+    let corner = Rect { left: l.tabs.right - ui.caption_width, top: ui.over, right: l.tabs.right, bottom: ui.caption_height }
+    v.frame_buttons(ui, corner, [(8, 0xE921), (9, if ui.over > 0 { 0xE923 } else { 0xE922 }), (20, 0xE8BB)], s)
+}
+
+/// The window's own buttons, in its corner: what WM_NCHITTEST calls each, or 0 if it's off, and its symbol.
+pub fn Canvas.frame_buttons(v: Canvas, ui: Ui, corner: Rect, buttons: Vec<(u64, u16)>, s: Skin) needs { Win, Gfx, std.Unsafe } {
+    if corner.is_empty() { return }
+    if !ui.own_buttons {
+        // Windows' own show through here.
+        v.clear(Rect { top: 0, ..corner }, 0)
+        return
+    }
+    let n = buttons.len().to_i32()
+    for i in 0..n {
+        let (kind, glyph) = buttons[i.to_u64()]
+        let r = Rect { left: corner.left + corner.width() * i / n, right: corner.left + corner.width() * (i + 1) / n, ..corner }
+        let hot = kind != 0 && ui.hot_button == kind
+        if hot { v.clear(r, if kind == 20 { 0xFFE8_1123 } else { blend(s.base, premultiplied(s.active)) }) }
+        v.glyph(ui.tiny_glyphs, glyph, r, if kind == 0 { s.faint } else if hot && kind == 20 { 0xFFFF_FFFF } else { s.text })
+    }
 }
 
 fn App.paint_nav(mut a: App, v: Canvas, l: Layout, s: Skin) needs { Win, Gfx, std.Unsafe } {

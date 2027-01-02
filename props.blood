@@ -65,6 +65,8 @@ pub struct Props {
     /// What the keyboard is on, once it's been used.
     focus: Part = .None
     copied: bool = false
+    /// `Ui.hot_button`, for this window.
+    hot_button: u64 = 0
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -484,7 +486,12 @@ fn on_props_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Thr
             let _ = Win.screen_to_client(h, mut at)
             return if press_at(h, at.x, at.y) == .None && at.y < ui_of(main_of(h)).px(PROPS_TOP) { 2 } else { 1 }
         }
+        0x00A0 => {
+            props_frame(h, w)
+            return Win.def_window_proc(h, m, w, l)
+        }
         0x02A2 => {
+            props_frame(h, 0)
             let answer: i64 = 0
             if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
             return Win.def_window_proc(h, m, w, l)
@@ -564,9 +571,8 @@ fn paint_props(h: u64) needs { Win, Gfx, std.Unsafe } {
                 v.clear(area, s.base)
                 if ui.glass { v.clear_around(close, ui.px(64), s.base) }
             }
-            // Windows' own button shows through here.
-            if !close.is_empty() { v.clear(close, 0) }
             let _ = std.hot.try_with_box<Props, bool>(state_of(h), { p =>
+                v.frame_buttons(Ui { hot_button: p.hot_button, ..ui }, close, [(20, 0xE8BB)], s)
                 p.paint(v, ui, s)
                 true
             })
@@ -574,6 +580,17 @@ fn paint_props(h: u64) needs { Win, Gfx, std.Unsafe } {
         }
     }
     let _ = Win.end_paint(h, ps)
+}
+
+fn props_frame(h: u64, hit: u64) needs { Win } {
+    let ui = ui_of(main_of(h))
+    let changed = std.hot.try_with_box_mut<Props, bool>(state_of(h), { p =>
+        let now = Ui { hot_button: p.hot_button, ..ui }
+        let moved = now.point_button(h, hit)
+        p.hot_button = now.hot_button
+        moved
+    }) ?? false
+    if changed { redraw(h) }
 }
 
 fn set_hot_part(h: u64, part: Part) needs { Win } {

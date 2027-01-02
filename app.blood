@@ -2018,6 +2018,14 @@ fn frame_size(h: u64) -> i32 needs { Win, Gfx } {
     Gfx.metric(33, dpi) + Gfx.metric(92, dpi)
 }
 
+/// The mouse moved over the window's frame, or left it.
+fn on_frame(h: u64, hit: u64) needs { Win } {
+    let corner = std.hot.try_with_box_mut<App, Rect>(state_of(h), { a =>
+        if a.ui.point_button(h, hit) { Rect { left: a.width - a.ui.caption_width, right: a.width, bottom: a.ui.caption_height } } else { Rect {} }
+    }) ?? Rect {}
+    if !corner.is_empty() { let _ = Win.invalidate(h, corner, 0) }
+}
+
 /// What part of the window the pointer is on, for Windows to resize and drag it by. Tabs sit where
 /// a title bar would be, so the space beside them drags the window.
 fn hit_frame(h: u64, w: u64, l: i64) -> i64 needs { Win, Gfx } {
@@ -2069,6 +2077,24 @@ fn dress_frame(h: u64, prefs: Prefs, dark: bool) -> bool needs { Win } {
     glass
 }
 
+/// Whether Windows can't color what's behind its buttons, which Windows 10 can't.
+fn needs_buttons(h: u64) -> bool needs { Win } {
+    let usual: u32 = 0xFFFF_FFFF
+    Win.dwm_set_attribute(h, 35, mut usual, 4) < 0
+}
+
+/// Notes which of the window's own buttons the mouse is on, or 0, if we're the ones drawing them. Answers
+/// whether that changed.
+fn Ui.point_button(mut ui: Ui, h: u64, hit: u64) -> bool needs { Win } {
+    if !ui.own_buttons { return false }
+    let now: u64 = if hit == 8 || hit == 9 || hit == 20 { hit } else { 0 }
+    // TME_LEAVE and TME_NONCLIENT
+    if now != 0 { let _ = Win.track_leave(TrackMouse { cb: 24, flags: 0x12, hwnd: h, hover: 0 }) }
+    let changed = ui.hot_button != now
+    ui.hot_button = now
+    changed
+}
+
 /// The color behind Windows' own buttons, and how far the glass reaches.
 fn dress_edge(h: u64, ui: Ui) needs { Win, Gfx } {
     let caption = if ui.glass { 0xFFFF_FFFFu32 } else { colorref(skin_of(ui).base) }
@@ -2091,7 +2117,7 @@ fn dress(h: u64) needs { Win, Gfx } {
     let glass = dress_frame(h, prefs, dark)
     let .Some(a) = take(h) else { return }
     let old = a.ui
-    let ui = Ui { dpi, dark, glass, big_icons: big, system_accent: windows_accent(), ..old }
+    let ui = Ui { dpi, dark, glass, own_buttons: needs_buttons(h), big_icons: big, system_accent: windows_accent(), ..old }
     ui.load_fonts(h)
     // A list control's rows are as tall as its images, so this empty list sets the height.
     ui.spacer = Win.image_list_create(ui.px(36), by_width(ui, P_ROWS, 24, 30, 38), 0x20, 1, 1)
@@ -2151,13 +2177,29 @@ fn wants_dark(prefs: Prefs) -> bool needs { Win } {
     reg_dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1) == 0
 }
 
+/// Whether Windows has this font. Asked for one it doesn't have, it quietly uses another.
+fn has_font(face: str) -> bool needs { Win } {
+    let font = Win.create_font(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, wide(face))
+    let dc = Win.get_dc(0)
+    let old = Win.select_object(dc, font)
+    let got: Vec<u16> = Vec.filled(64, 0)
+    let _ = Win.text_face(dc, 64, mut got)
+    let _ = Win.select_object(dc, old)
+    let _ = Win.release_dc(0, dc)
+    let _ = Win.delete_object(font)
+    same_text(from_wide(got), face)
+}
+
 /// Makes the fonts for this scale and the chosen typeface, and works out the accent color.
 fn Ui.load_fonts(mut ui: Ui, h: u64) needs { Win, Gfx } {
     ui.recolor()
     let chosen = ui.prefs.get(P_FONT)
     let faces: Vec<str> = ["Segoe UI Variable Text", "Segoe UI", "Bahnschrift", "Cascadia Mono", "Trebuchet MS", "Verdana"]
-    let own = chosen == 0
-    let face = faces[chosen.to_u64()].clone()
+    // Windows 10 has neither the first of these nor Cascadia, and an older font of symbols.
+    let there = has_font(faces[chosen.to_u64()])
+    let own = chosen == 0 && there
+    let face = if there { faces[chosen.to_u64()].clone() } else if chosen == 3 { "Consolas" } else { "Segoe UI" }
+    let symbols = if has_font("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
     // Verdana and Cascadia are wide, so they're drawn a little smaller.
     let less: i32 = if chosen == 3 || chosen == 5 { 1 } else { 0 }
     ui.font = make_font(ui, 14 - less, 400, face, 5)
@@ -2165,11 +2207,11 @@ fn Ui.load_fonts(mut ui: Ui, h: u64) needs { Win, Gfx } {
     ui.small = make_font(ui, 12 - less, 400, if own { "Segoe UI Variable Small" } else { face.clone() }, 5)
     ui.title = make_font(ui, 22 - less, 600, if own { "Segoe UI Variable Display" } else { face }, 5)
     ui.mono = make_font(ui, 12, 400, "Consolas", 5)
-    ui.tall = make_font(ui, 21, 400, "Segoe UI Variable Text", 5)
+    ui.tall = make_font(ui, 21, 400, if has_font("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" }, 5)
     // Plain smoothing: ClearType puts coloured edges on thin symbols.
-    ui.glyphs = make_font(ui, 16, 400, "Segoe Fluent Icons", 4)
-    ui.tiny_glyphs = make_font(ui, 11, 400, "Segoe Fluent Icons", 4)
-    ui.huge_glyphs = make_font(ui, 40, 400, "Segoe Fluent Icons", 4)
+    ui.glyphs = make_font(ui, 16, 400, symbols, 4)
+    ui.tiny_glyphs = make_font(ui, 11, 400, symbols, 4)
+    ui.huge_glyphs = make_font(ui, 40, 400, symbols, 4)
     ui.theme = Gfx.open_theme(h, wide("TEXTSTYLE"))
 }
 
@@ -2212,7 +2254,13 @@ fn on_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { Win, Gfx, Shell, Co
             p.write(Rect { top, ..p.read() })
         }
         0x0084 => return hit_frame(h, w, l)
+        // WM_NCMOUSEMOVE
+        0x00A0 => {
+            on_frame(h, w)
+            return Win.def_window_proc(h, m, w, l)
+        }
         0x02A2 => {
+            on_frame(h, 0)
             let answer: i64 = 0
             if Gfx.dwm_proc(h, m, w, l, mut answer) != 0 { return answer }
             return Win.def_window_proc(h, m, w, l)

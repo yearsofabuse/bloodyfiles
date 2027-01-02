@@ -1,7 +1,7 @@
 /// bloodyfiles: a small, native Windows file explorer.
 Package {
     name: "bloodyfiles"
-    version: "1.0.0"
+    version: "1.0.1"
     entry: "bloodyfiles.main"
     windows: Windows { icon: "bloodyfiles.ico", product: "bloodyfiles", description: "bloodyfiles file explorer" }
     ffi: .Some { value: Ffi {
@@ -112,6 +112,7 @@ Package {
             "GetSystemMetricsForDpi",
             "GetSystemTimeAsFileTime",
             "GetTempPathW",
+            "GetTextFaceW",
             "GetTickCount64",
             "GetTimeFormatEx",
             "GetTokenInformation",
@@ -244,6 +245,7 @@ Package {
             "ico",
             "lnk",
             "move",
+            "open",
             "pick",
             "recycle",
             "restore",

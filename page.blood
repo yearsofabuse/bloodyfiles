@@ -6,7 +6,7 @@ namespace bloodyfiles
 /// The path of a tab that shows Settings. No folder's path looks like it.
 pub const PAGE: str = "|settings"
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.0.1"
 
 pub struct Page {
     /// Which page is open, as a place in `page_list`.
